@@ -133,3 +133,5 @@ k6 run scripts/k6/checkout-smoke.js
 - **Tenant RLS & Outbox/Inbox (`infra/sql/001_rls_and_outbox.sql`, `outbox-inbox.service.ts`):** Adds PostgreSQL RLS policy definitions, CloudEvents outbox envelope helper, and idempotent inbox deduplication.
 - **Checkout Outbox Emission (`checkout-stock.controller.ts`):** Emits `InventoryReserved` and `StockReleased` CloudEvents via `OutboxInboxService` when reservations or releases succeed.
 - **Checkout Saga (`checkout-saga.service.ts`):** Enforces seller count limits and idempotency keys, reserves stock via `HotpathClientService` with release compensation, creates `OrderGroup` and seller `Suborder` records, and emits `OrderGroupCreated` / `OrderGroupCancelled` outbox events.
+- **Payment Provider Adapters (`payment-provider.adapter.ts`):** Defines `PaymentProviderAdapter` with `StripeSandboxAdapter` (USD / HMAC signature verification) and `SslCommerzSandboxAdapter` (BDT / IPN validation).
+- **Tenant Payment Router (`payment-router.service.ts`):** Routes tenants dynamically to `StripeSandboxAdapter` or `SslCommerzSandboxAdapter` based on tenant configuration and currency.
