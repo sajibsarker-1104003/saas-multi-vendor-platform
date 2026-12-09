@@ -135,3 +135,4 @@ k6 run scripts/k6/checkout-smoke.js
 - **Checkout Saga (`checkout-saga.service.ts`):** Enforces seller count limits and idempotency keys, reserves stock via `HotpathClientService` with release compensation, creates `OrderGroup` and seller `Suborder` records, and emits `OrderGroupCreated` / `OrderGroupCancelled` outbox events.
 - **Payment Provider Adapters (`payment-provider.adapter.ts`):** Defines `PaymentProviderAdapter` with `StripeSandboxAdapter` (USD / HMAC signature verification) and `SslCommerzSandboxAdapter` (BDT / IPN validation).
 - **Tenant Payment Router (`payment-router.service.ts`):** Routes tenants dynamically to `StripeSandboxAdapter` or `SslCommerzSandboxAdapter` based on tenant configuration and currency.
+- **Commission & Double-Entry Ledger (`ledger-commission.service.ts`):** Records immutable commission snapshots, posts balanced debit/credit journal entries and refund reversals, and enforces the zero-sum invariant.
