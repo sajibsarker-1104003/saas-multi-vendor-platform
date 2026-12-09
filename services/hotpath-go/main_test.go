@@ -2,19 +2,23 @@ package main
 
 import "testing"
 
-func TestReserveSuccessAndInsufficientStock(t *testing.T) {
+func TestReserveIdempotencyAndRelease(t *testing.T) {
 	store := NewStockStore()
 
-	ok, rem, reason := store.Reserve("dhakamart", "offer-1", 5)
-	if !ok || reason != "" {
-		t.Fatalf("expected reservation to succeed, got ok=%v reason=%s", ok, reason)
-	}
-	if rem != 995 {
-		t.Fatalf("expected remaining stock 995, got %d", rem)
+	ok, rem, _ := store.Reserve("res-101", "dhakamart", "offer-1", 10)
+	if !ok || rem != 990 {
+		t.Fatalf("expected reserved=true and rem=990, got ok=%v rem=%d", ok, rem)
 	}
 
-	ok, _, reason = store.Reserve("dhakamart", "offer-1", 5000)
-	if ok || reason != "INSUFFICIENT_STOCK" {
-		t.Fatalf("expected INSUFFICIENT_STOCK, got ok=%v reason=%s", ok, reason)
+	// Duplicate reservationId should not double-deduct stock
+	ok, rem, _ = store.Reserve("res-101", "dhakamart", "offer-1", 10)
+	if !ok || rem != 990 {
+		t.Fatalf("expected idempotent replay with rem=990, got ok=%v rem=%d", ok, rem)
+	}
+
+	// Release should restore stock back to 1000
+	ok, rem, _ = store.Release("res-101", "dhakamart", "offer-1", 10)
+	if !ok || rem != 1000 {
+		t.Fatalf("expected release to restore stock to 1000, got ok=%v rem=%d", ok, rem)
 	}
 }

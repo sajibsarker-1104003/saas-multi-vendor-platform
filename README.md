@@ -121,3 +121,4 @@ node --test apps/core-api/test/settlement-invariants.spec.mjs
 ./scripts/smoke-e2e.sh
 k6 run scripts/k6/checkout-smoke.js
 ```
+- **Reservation Idempotency & Release (`services/hotpath-go`):** Supports `reservationId` / `x-idempotency-key` deduplication on `POST /reserve` and stock restoration via `POST /release`, plus load testing with `scripts/k6/reserve-load.js`.
