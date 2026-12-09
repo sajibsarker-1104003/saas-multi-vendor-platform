@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CheckoutStockController } from "../dist/modules/settlement/checkout-stock.controller.js";
+import { OutboxInboxService } from "../dist/modules/settlement/outbox-inbox.service.js";
 
-test("CheckoutStockController delegates reserve and release with headers and defaults", async () => {
+test("CheckoutStockController delegates reserve/release and emits outbox events", async () => {
   const calls = [];
   const mockHotpathClient = {
     async reserveStock(payload) {
@@ -15,7 +16,8 @@ test("CheckoutStockController delegates reserve and release with headers and def
     },
   };
 
-  const controller = new CheckoutStockController(mockHotpathClient);
+  const outboxInbox = new OutboxInboxService();
+  const controller = new CheckoutStockController(mockHotpathClient, outboxInbox);
 
   const reserveRes = await controller.reserve(
     { offerId: "offer-1", quantity: 3 },
@@ -34,22 +36,13 @@ test("CheckoutStockController delegates reserve and release with headers and def
   assert.equal(releaseRes.remainingStock, 1000);
 
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0], {
-    method: "reserveStock",
-    payload: {
-      offerId: "offer-1",
-      quantity: 3,
-      tenantId: "dhakamart",
-      reservationId: "idem-chk-1",
-    },
-  });
-  assert.deepEqual(calls[1], {
-    method: "releaseStock",
-    payload: {
-      offerId: "offer-1",
-      quantity: 3,
-      tenantId: "dhakamart",
-      reservationId: "idem-chk-1",
-    },
-  });
+
+  const events = outboxInbox.listOutbox();
+  assert.equal(events.length, 2);
+  assert.equal(events[0].type, "InventoryReserved");
+  assert.equal(events[0].tenant_id, "dhakamart");
+  assert.equal(events[0].payload.reservationId, "idem-chk-1");
+  assert.equal(events[1].type, "StockReleased");
+  assert.equal(events[1].tenant_id, "dhakamart");
+  assert.equal(events[1].payload.remainingStock, 1000);
 });

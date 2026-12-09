@@ -130,3 +130,5 @@ k6 run scripts/k6/checkout-smoke.js
 - **Redis Stock Backend (`services/hotpath-go/redis_store.go`):** Supports `REDIS_ADDR` with `SETNX` idempotency keys (`hotpath:res:<id>`) and atomic `DECRBY`/`INCRBY` stock adjustments (`hotpath:stock:<tenant>:<offer>`).
 - **Checkout Stock Endpoints (`apps/core-api/src/modules/settlement/checkout-stock.controller.ts`):** Exposes `POST /checkout/reserve` and `POST /checkout/release` backed by `HotpathClientService`.
 - **Checkout Controller Test (`apps/core-api/test/checkout-stock.controller.spec.mjs`):** Verifies `CheckoutStockController` reserve/release delegation and header handling.
+- **Tenant RLS & Outbox/Inbox (`infra/sql/001_rls_and_outbox.sql`, `outbox-inbox.service.ts`):** Adds PostgreSQL RLS policy definitions, CloudEvents outbox envelope helper, and idempotent inbox deduplication.
+- **Checkout Outbox Emission (`checkout-stock.controller.ts`):** Emits `InventoryReserved` and `StockReleased` CloudEvents via `OutboxInboxService` when reservations or releases succeed.
