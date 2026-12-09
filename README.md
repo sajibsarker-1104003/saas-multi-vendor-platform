@@ -100,3 +100,24 @@ A multi-tenant, event-driven commerce engine built with **NestJS**, **Next.js**,
    ```text
    === SMOKE TEST PASSED ===
    ```
+
+## Architecture, Settlement & Verification
+
+### Core Reliability & Settlement Modules (`apps/core-api`)
+- **Outbox Relay (`src/modules/outbox/outbox-relay.service.ts`):** Claims unpublished `outbox_events` with `FOR UPDATE SKIP LOCKED` and marks `published = TRUE`.
+- **Idempotent Consumer (`src/modules/outbox/idempotent-consumer.service.ts`):** Deduplicates events via `processed_events`.
+- **Reservation Sweeper (`src/modules/settlement/reservation-sweeper.service.ts`):** Expires stale `PENDING` order groups past TTL.
+- **Payout Eligibility & Ledger Invariant (`src/modules/settlement/payout-eligibility.service.ts`):** Checks capture, delivery, return window, disputes, KYC, minimum threshold, and zero-sum `ledger_lines` (`SUM(DEBIT) === SUM(CREDIT)`).
+- **Vendor Fulfillment (`src/modules/settlement/vendor-fulfillment.service.ts`):** Enforces seller checkout cap (default `20`), KYC check, and immutable commission snapshots.
+- **Reconciliation (`src/modules/settlement/reconciliation.service.ts`):** Builds deterministic payout idempotency keys and reconciles PSP settlement records against ledger totals.
+
+### Go Hot-Path Starter (`services/hotpath-go`)
+- Exposes `GET /health` and `POST /reserve` on `HOTPATH_PORT` (default `8088`) for high-concurrency stock reservations.
+
+### Verification Commands
+```bash
+yarn --cwd apps/core-api build
+node --test apps/core-api/test/settlement-invariants.spec.mjs
+./scripts/smoke-e2e.sh
+k6 run scripts/k6/checkout-smoke.js
+```

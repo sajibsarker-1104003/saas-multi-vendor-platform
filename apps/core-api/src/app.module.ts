@@ -1,3 +1,9 @@
+import { ReconciliationService } from "./modules/settlement/reconciliation.service";
+import { VendorFulfillmentService } from "./modules/settlement/vendor-fulfillment.service";
+import { PayoutEligibilityService } from "./modules/settlement/payout-eligibility.service";
+import { ReservationSweeperService } from "./modules/settlement/reservation-sweeper.service";
+import { IdempotentConsumerService } from "./modules/outbox/idempotent-consumer.service";
+import { OutboxRelayService } from "./modules/outbox/outbox-relay.service";
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { Pool } from 'pg';
 import Redis from 'ioredis';
