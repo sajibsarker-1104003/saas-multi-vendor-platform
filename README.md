@@ -127,3 +127,6 @@ k6 run scripts/k6/checkout-smoke.js
 - **Fallback Test:** `node --test apps/core-api/test/hotpath-client-fallback.spec.mjs` verifies `reserveStock` and `releaseStock` when `hotpath-go` is unreachable.
 - **Sweeper Release Hook (`apps/core-api/src/modules/settlement/reservation-sweeper.service.ts`):** Connected with `HotpathClientService` so expired reservations can release stock cleanly.
 - **PostgreSQL Stock Backend (`services/hotpath-go`):** Uses `pgx/v5` row-level locking (`FOR UPDATE`) and `hotpath_reservations` idempotency keys when `DATABASE_URL` is set, with automatic in-memory fallback when unset.
+- **Redis Stock Backend (`services/hotpath-go/redis_store.go`):** Supports `REDIS_ADDR` with `SETNX` idempotency keys (`hotpath:res:<id>`) and atomic `DECRBY`/`INCRBY` stock adjustments (`hotpath:stock:<tenant>:<offer>`).
+- **Checkout Stock Endpoints (`apps/core-api/src/modules/settlement/checkout-stock.controller.ts`):** Exposes `POST /checkout/reserve` and `POST /checkout/release` backed by `HotpathClientService`.
+- **Checkout Controller Test (`apps/core-api/test/checkout-stock.controller.spec.mjs`):** Verifies `CheckoutStockController` reserve/release delegation and header handling.

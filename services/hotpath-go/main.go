@@ -259,6 +259,14 @@ func main() {
 
 	var store StockBackend = NewMemoryStore()
 	backendMode := "memory"
+	if redisAddr := os.Getenv("REDIS_ADDR"); redisAddr != "" {
+		if rStore, err := NewRedisStore(context.Background(), redisAddr); err != nil {
+			log.Printf("redis unavailable, continuing fallback: %v", err)
+		} else {
+			store = rStore
+			backendMode = "redis"
+		}
+	}
 	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
 		pgStore, err := NewPostgresStore(context.Background(), dbURL)
 		if err != nil {

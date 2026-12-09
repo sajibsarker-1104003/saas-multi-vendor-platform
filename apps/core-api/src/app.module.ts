@@ -1,3 +1,4 @@
+import { CheckoutStockController } from "./modules/settlement/checkout-stock.controller";
 import { HotpathClientService } from "./modules/settlement/hotpath-client.service";
 import { ReconciliationService } from "./modules/settlement/reconciliation.service";
 import { VendorFulfillmentService } from "./modules/settlement/vendor-fulfillment.service";
@@ -23,7 +24,8 @@ import { SettlementService } from './modules/settlement/settlement.service';
 import { SettlementController } from './modules/settlement/settlement.controller';
 
 @Module({
-  controllers: [CheckoutController, LedgerReadController, SettlementController],
+  controllers: [
+    CheckoutStockController,CheckoutController, LedgerReadController, SettlementController],
   providers: [
     HotpathClientService,
     {
