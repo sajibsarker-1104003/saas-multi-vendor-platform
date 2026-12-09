@@ -138,3 +138,4 @@ k6 run scripts/k6/checkout-smoke.js
 - **Commission & Double-Entry Ledger (`ledger-commission.service.ts`):** Records immutable commission snapshots, posts balanced debit/credit journal entries and refund reversals, and enforces the zero-sum invariant.
 - **Payout Eligibility & Reconciliation (`payout-reconciliation.service.ts`):** Evaluates seller payout rules idempotently and reconciles daily ledger figures against PSP reports with mismatch alerts.
 - **Multi-Stage Dockerfiles (`services/hotpath-go/Dockerfile`, `apps/core-api/Dockerfile`, `apps/web/Dockerfile`):** Builds slim production images for Go hotpath, NestJS core-api, and Next.js web.
+- **k6 Load Test (`loadtest/checkout-stock.js`):** Runs concurrent `/checkout/reserve` and `/checkout/release` requests against `core-api` (`CORE_API_URL`, `TENANT_ID`, `OFFER_ID`, `VUS`, `DURATION`).
