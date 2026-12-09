@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"os"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type ReserveRequest struct {
@@ -31,22 +34,25 @@ type ReleaseRequest struct {
 	Quantity      int    `json:"quantity"`
 }
 
-type StockStore struct {
+type StockBackend interface {
+	Reserve(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string)
+	Release(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string)
+}
+
+type MemoryStore struct {
 	mu           sync.Mutex
 	stock        map[string]int
 	reservations map[string]int
 }
 
-func NewStockStore() *StockStore {
-	return &StockStore{
-		stock: map[string]int{
-			"default:offer-1": 1000,
-		},
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		stock:        map[string]int{"default:offer-1": 1000},
 		reservations: make(map[string]int),
 	}
 }
 
-func (s *StockStore) Reserve(reservationID, tenantID, offerID string, qty int) (bool, int, string) {
+func (s *MemoryStore) Reserve(_ context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string) {
 	if tenantID == "" || offerID == "" || qty <= 0 {
 		return false, 0, "INVALID_RESERVATION_PAYLOAD"
 	}
@@ -58,17 +64,14 @@ func (s *StockStore) Reserve(reservationID, tenantID, offerID string, qty int) (
 	if !ok {
 		cur = 1000
 	}
-
 	if reservationID != "" {
-		if prevQty, exists := s.reservations[reservationID]; exists {
-			return true, cur, "IDEMPOTENT_REPLAY_" + string(rune('0'+(prevQty%10)))
+		if _, exists := s.reservations[reservationID]; exists {
+			return true, cur, "IDEMPOTENT_REPLAY"
 		}
 	}
-
 	if cur < qty {
 		return false, cur, "INSUFFICIENT_STOCK"
 	}
-
 	s.stock[key] = cur - qty
 	if reservationID != "" {
 		s.reservations[reservationID] = qty
@@ -76,7 +79,7 @@ func (s *StockStore) Reserve(reservationID, tenantID, offerID string, qty int) (
 	return true, cur - qty, ""
 }
 
-func (s *StockStore) Release(reservationID, tenantID, offerID string, qty int) (bool, int, string) {
+func (s *MemoryStore) Release(_ context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string) {
 	if tenantID == "" || offerID == "" {
 		return false, 0, "INVALID_RELEASE_PAYLOAD"
 	}
@@ -88,7 +91,6 @@ func (s *StockStore) Release(reservationID, tenantID, offerID string, qty int) (
 	if !ok {
 		cur = 1000
 	}
-
 	releaseQty := qty
 	if reservationID != "" {
 		reservedQty, exists := s.reservations[reservationID]
@@ -98,13 +100,155 @@ func (s *StockStore) Release(reservationID, tenantID, offerID string, qty int) (
 		releaseQty = reservedQty
 		delete(s.reservations, reservationID)
 	}
+	if releaseQty <= 0 {
+		return false, cur, "INVALID_RELEASE_QTY"
+	}
+	s.stock[key] = cur + releaseQty
+	return true, cur + releaseQty, ""
+}
+
+type PostgresStore struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgresStore(ctx context.Context, dbURL string) (*PostgresStore, error) {
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		return nil, err
+	}
+	schema := `
+CREATE TABLE IF NOT EXISTS hotpath_stock_balances (
+	tenant_id TEXT NOT NULL,
+	offer_id TEXT NOT NULL,
+	available_qty INTEGER NOT NULL DEFAULT 1000,
+	PRIMARY KEY (tenant_id, offer_id)
+);
+CREATE TABLE IF NOT EXISTS hotpath_reservations (
+	reservation_id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL,
+	offer_id TEXT NOT NULL,
+	quantity INTEGER NOT NULL
+);`
+	if _, err := pool.Exec(ctx, schema); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return &PostgresStore{pool: pool}, nil
+}
+
+func (p *PostgresStore) Reserve(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string) {
+	if tenantID == "" || offerID == "" || qty <= 0 {
+		return false, 0, "INVALID_RESERVATION_PAYLOAD"
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return false, 0, "DB_BEGIN_ERROR"
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO hotpath_stock_balances (tenant_id, offer_id, available_qty)
+		VALUES ($1, $2, 1000)
+		ON CONFLICT (tenant_id, offer_id) DO NOTHING
+	`, tenantID, offerID); err != nil {
+		return false, 0, "DB_INIT_ERROR"
+	}
+
+	var cur int
+	if err := tx.QueryRow(ctx, `
+		SELECT available_qty FROM hotpath_stock_balances
+		WHERE tenant_id = $1 AND offer_id = $2
+		FOR UPDATE
+	`, tenantID, offerID).Scan(&cur); err != nil {
+		return false, 0, "DB_LOCK_ERROR"
+	}
+
+	if reservationID != "" {
+		var existingQty int
+		if err := tx.QueryRow(ctx, `
+			SELECT quantity FROM hotpath_reservations WHERE reservation_id = $1
+		`, reservationID).Scan(&existingQty); err == nil {
+			if err := tx.Commit(ctx); err != nil {
+				return false, cur, "DB_COMMIT_ERROR"
+			}
+			return true, cur, "IDEMPOTENT_REPLAY"
+		}
+	}
+
+	if cur < qty {
+		return false, cur, "INSUFFICIENT_STOCK"
+	}
+
+	nextQty := cur - qty
+	if _, err := tx.Exec(ctx, `
+		UPDATE hotpath_stock_balances SET available_qty = $3
+		WHERE tenant_id = $1 AND offer_id = $2
+	`, tenantID, offerID, nextQty); err != nil {
+		return false, cur, "DB_UPDATE_ERROR"
+	}
+
+	if reservationID != "" {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO hotpath_reservations (reservation_id, tenant_id, offer_id, quantity)
+			VALUES ($1, $2, $3, $4)
+		`, reservationID, tenantID, offerID, qty); err != nil {
+			return false, cur, "DB_RESERVATION_INSERT_ERROR"
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, cur, "DB_COMMIT_ERROR"
+	}
+	return true, nextQty, ""
+}
+
+func (p *PostgresStore) Release(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string) {
+	if tenantID == "" || offerID == "" {
+		return false, 0, "INVALID_RELEASE_PAYLOAD"
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return false, 0, "DB_BEGIN_ERROR"
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var cur int
+	if err := tx.QueryRow(ctx, `
+		SELECT available_qty FROM hotpath_stock_balances
+		WHERE tenant_id = $1 AND offer_id = $2
+		FOR UPDATE
+	`, tenantID, offerID).Scan(&cur); err != nil {
+		return false, 0, "DB_LOCK_ERROR"
+	}
+
+	releaseQty := qty
+	if reservationID != "" {
+		var storedQty int
+		if err := tx.QueryRow(ctx, `
+			DELETE FROM hotpath_reservations WHERE reservation_id = $1
+			RETURNING quantity
+		`, reservationID).Scan(&storedQty); err != nil {
+			return false, cur, "RESERVATION_NOT_FOUND"
+		}
+		releaseQty = storedQty
+	}
 
 	if releaseQty <= 0 {
 		return false, cur, "INVALID_RELEASE_QTY"
 	}
 
-	s.stock[key] = cur + releaseQty
-	return true, cur + releaseQty, ""
+	nextQty := cur + releaseQty
+	if _, err := tx.Exec(ctx, `
+		UPDATE hotpath_stock_balances SET available_qty = $3
+		WHERE tenant_id = $1 AND offer_id = $2
+	`, tenantID, offerID, nextQty); err != nil {
+		return false, cur, "DB_UPDATE_ERROR"
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, cur, "DB_COMMIT_ERROR"
+	}
+	return true, nextQty, ""
 }
 
 func main() {
@@ -112,7 +256,18 @@ func main() {
 	if port == "" {
 		port = "8088"
 	}
-	store := NewStockStore()
+
+	var store StockBackend = NewMemoryStore()
+	backendMode := "memory"
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+		pgStore, err := NewPostgresStore(context.Background(), dbURL)
+		if err != nil {
+			log.Printf("postgres unavailable, falling back to memory store: %v", err)
+		} else {
+			store = pgStore
+			backendMode = "postgres"
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +275,7 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":  "ok",
 			"service": "hotpath-go",
+			"backend": backendMode,
 		})
 	})
 
@@ -139,7 +295,7 @@ func main() {
 		if req.ReservationID == "" {
 			req.ReservationID = r.Header.Get("x-idempotency-key")
 		}
-		ok, rem, reason := store.Reserve(req.ReservationID, req.TenantID, req.OfferID, req.Quantity)
+		ok, rem, reason := store.Reserve(r.Context(), req.ReservationID, req.TenantID, req.OfferID, req.Quantity)
 		status := http.StatusOK
 		if !ok {
 			status = http.StatusConflict
@@ -171,7 +327,7 @@ func main() {
 		if req.ReservationID == "" {
 			req.ReservationID = r.Header.Get("x-idempotency-key")
 		}
-		ok, rem, reason := store.Release(req.ReservationID, req.TenantID, req.OfferID, req.Quantity)
+		ok, rem, reason := store.Release(r.Context(), req.ReservationID, req.TenantID, req.OfferID, req.Quantity)
 		status := http.StatusOK
 		if !ok {
 			status = http.StatusConflict
@@ -188,7 +344,7 @@ func main() {
 	})
 
 	addr := ":" + port
-	log.Printf("hotpath-go listening on %s", addr)
+	log.Printf("hotpath-go (%s) listening on %s", backendMode, addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatal(err)
 	}

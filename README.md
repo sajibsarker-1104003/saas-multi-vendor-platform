@@ -126,3 +126,4 @@ k6 run scripts/k6/checkout-smoke.js
 - **NestJS Hotpath Client (`apps/core-api/src/modules/settlement/hotpath-client.service.ts`):** Calls `hotpath-go` `/reserve` and `/release` with timeout (`HOTPATH_TIMEOUT_MS`) and configurable fallback (`HOTPATH_FALLBACK_ENABLED`).
 - **Fallback Test:** `node --test apps/core-api/test/hotpath-client-fallback.spec.mjs` verifies `reserveStock` and `releaseStock` when `hotpath-go` is unreachable.
 - **Sweeper Release Hook (`apps/core-api/src/modules/settlement/reservation-sweeper.service.ts`):** Connected with `HotpathClientService` so expired reservations can release stock cleanly.
+- **PostgreSQL Stock Backend (`services/hotpath-go`):** Uses `pgx/v5` row-level locking (`FOR UPDATE`) and `hotpath_reservations` idempotency keys when `DATABASE_URL` is set, with automatic in-memory fallback when unset.
