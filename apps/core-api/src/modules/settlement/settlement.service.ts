@@ -79,7 +79,7 @@ export class SettlementService {
           [
             uuidv7(),
             tenant.id,
-            DomainEventType.ORDER_CANCELLED || 'ORDER_CANCELLED',
+            'ORDER_CANCELLED',
             input.orderGroupId,
             JSON.stringify({
               orderGroupId: input.orderGroupId,
@@ -296,7 +296,7 @@ export class SettlementService {
         [
           uuidv7(),
           tenant.id,
-          DomainEventType.ORDER_CANCELLED || 'ORDER_REFUNDED',
+          'ORDER_REFUNDED',
           input.orderGroupId,
           JSON.stringify({
             orderGroupId: input.orderGroupId,
@@ -364,7 +364,7 @@ export class SettlementService {
         [
           uuidv7(),
           tenant.id,
-          DomainEventType.PAYOUT_SETTLED || 'SELLER_PAYOUT_SETTLED',
+          'SELLER_PAYOUT_SETTLED',
           payoutId,
           JSON.stringify({
             payoutId,
