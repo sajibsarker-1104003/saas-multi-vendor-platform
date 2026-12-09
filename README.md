@@ -136,3 +136,4 @@ k6 run scripts/k6/checkout-smoke.js
 - **Payment Provider Adapters (`payment-provider.adapter.ts`):** Defines `PaymentProviderAdapter` with `StripeSandboxAdapter` (USD / HMAC signature verification) and `SslCommerzSandboxAdapter` (BDT / IPN validation).
 - **Tenant Payment Router (`payment-router.service.ts`):** Routes tenants dynamically to `StripeSandboxAdapter` or `SslCommerzSandboxAdapter` based on tenant configuration and currency.
 - **Commission & Double-Entry Ledger (`ledger-commission.service.ts`):** Records immutable commission snapshots, posts balanced debit/credit journal entries and refund reversals, and enforces the zero-sum invariant.
+- **Payout Eligibility & Reconciliation (`payout-reconciliation.service.ts`):** Evaluates seller payout rules idempotently and reconciles daily ledger figures against PSP reports with mismatch alerts.
