@@ -132,3 +132,4 @@ k6 run scripts/k6/checkout-smoke.js
 - **Checkout Controller Test (`apps/core-api/test/checkout-stock.controller.spec.mjs`):** Verifies `CheckoutStockController` reserve/release delegation and header handling.
 - **Tenant RLS & Outbox/Inbox (`infra/sql/001_rls_and_outbox.sql`, `outbox-inbox.service.ts`):** Adds PostgreSQL RLS policy definitions, CloudEvents outbox envelope helper, and idempotent inbox deduplication.
 - **Checkout Outbox Emission (`checkout-stock.controller.ts`):** Emits `InventoryReserved` and `StockReleased` CloudEvents via `OutboxInboxService` when reservations or releases succeed.
+- **Checkout Saga (`checkout-saga.service.ts`):** Enforces seller count limits and idempotency keys, reserves stock via `HotpathClientService` with release compensation, creates `OrderGroup` and seller `Suborder` records, and emits `OrderGroupCreated` / `OrderGroupCancelled` outbox events.
