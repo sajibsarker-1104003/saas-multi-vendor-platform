@@ -59,6 +59,55 @@ services:
     volumes:
       - meili_data:/meili_data
 
+  hotpath-go:
+    build:
+      context: ./services/hotpath-go
+    container_name: mv_hotpath_go
+    environment:
+      PORT: "8080"
+      REDIS_ADDR: "redis:6379"
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/marketplace?sslmode=disable"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  core-api:
+    build:
+      context: .
+      dockerfile: apps/core-api/Dockerfile
+    container_name: mv_core_api
+    environment:
+      PORT: "4000"
+      HOTPATH_URL: "http://hotpath-go:8080"
+      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/marketplace?sslmode=disable"
+      REDIS_URL: "redis://redis:6379"
+      KAFKA_BROKERS: "redpanda:9092"
+      MEILISEARCH_HOST: "http://meilisearch:7700"
+      MEILISEARCH_API_KEY: "local_master_key_change_me"
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      hotpath-go:
+        condition: service_started
+
+  web:
+    build:
+      context: ./apps/web
+    container_name: mv_web
+    ports:
+      - "3000:3000"
+    depends_on:
+      core-api:
+        condition: service_started
+
 volumes:
   pg_data:
   redis_data:
