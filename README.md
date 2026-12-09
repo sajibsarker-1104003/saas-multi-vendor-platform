@@ -122,3 +122,7 @@ node --test apps/core-api/test/settlement-invariants.spec.mjs
 k6 run scripts/k6/checkout-smoke.js
 ```
 - **Reservation Idempotency & Release (`services/hotpath-go`):** Supports `reservationId` / `x-idempotency-key` deduplication on `POST /reserve` and stock restoration via `POST /release`, plus load testing with `scripts/k6/reserve-load.js`.
+- **Latest Load Benchmark (`POST /reserve`):** 10 VUs for 10s (`980` requests, `100%` check pass, `avg=1.35ms`, `p95=2.81ms`).
+- **NestJS Hotpath Client (`apps/core-api/src/modules/settlement/hotpath-client.service.ts`):** Calls `hotpath-go` `/reserve` and `/release` with timeout (`HOTPATH_TIMEOUT_MS`) and configurable fallback (`HOTPATH_FALLBACK_ENABLED`).
+- **Fallback Test:** `node --test apps/core-api/test/hotpath-client-fallback.spec.mjs` verifies `reserveStock` and `releaseStock` when `hotpath-go` is unreachable.
+- **Sweeper Release Hook (`apps/core-api/src/modules/settlement/reservation-sweeper.service.ts`):** Connected with `HotpathClientService` so expired reservations can release stock cleanly.

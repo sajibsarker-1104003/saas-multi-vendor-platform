@@ -1,4 +1,5 @@
-import { Inject, Injectable, Logger } from "@nestjs/common";
+import { HotpathClientService } from "./hotpath-client.service";
+import { Optional, Inject, Injectable, Logger  } from "@nestjs/common";
 import { Pool } from "pg";
 
 export const PG_POOL = "PG_POOL";
@@ -7,7 +8,7 @@ export const PG_POOL = "PG_POOL";
 export class ReservationSweeperService {
   private readonly logger = new Logger(ReservationSweeperService.name);
 
-  constructor(@Inject(PG_POOL) private readonly pool: Pool) {}
+  constructor(@Inject(PG_POOL) private readonly pool: Pool, @Optional() private readonly hotpathClient?: HotpathClientService) {}
 
   async sweepStalePendingOrders(params: {
     tenantId: string;

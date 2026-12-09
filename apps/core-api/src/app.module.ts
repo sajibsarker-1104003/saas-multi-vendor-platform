@@ -1,3 +1,4 @@
+import { HotpathClientService } from "./modules/settlement/hotpath-client.service";
 import { ReconciliationService } from "./modules/settlement/reconciliation.service";
 import { VendorFulfillmentService } from "./modules/settlement/vendor-fulfillment.service";
 import { PayoutEligibilityService } from "./modules/settlement/payout-eligibility.service";
@@ -24,6 +25,7 @@ import { SettlementController } from './modules/settlement/settlement.controller
 @Module({
   controllers: [CheckoutController, LedgerReadController, SettlementController],
   providers: [
+    HotpathClientService,
     {
       provide: Pool,
       useFactory: () =>
