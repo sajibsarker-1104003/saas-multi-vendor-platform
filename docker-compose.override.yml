@@ -1,0 +1,8 @@
+services:
+  core-api:
+    environment:
+      NODE_ENV: development
+  web:
+    environment:
+      NODE_ENV: development
+      NEXT_PUBLIC_CORE_API_URL: http://localhost:4000

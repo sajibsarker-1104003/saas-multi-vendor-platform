@@ -1,0 +1,19 @@
+{
+  "name": "saas-multi-vendor-platform",
+  "version": "0.2.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "yarn --cwd packages/contracts build && yarn --cwd packages/database build && yarn --cwd apps/core-api build",
+    "dev": "yarn --cwd apps/core-api dev",
+    "relay:dev": "yarn --cwd apps/core-api relay:dev",
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3"
+  }
+}

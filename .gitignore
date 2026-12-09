@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.next/
+.env
+.turbo/
+*.log
+.DS_Store

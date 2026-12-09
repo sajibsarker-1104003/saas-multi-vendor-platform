@@ -1,0 +1,102 @@
+# Multi-Tenant Commerce Platform — Settlement, Refunds, Payouts & E2E Guide
+
+A multi-tenant, event-driven commerce engine built with **NestJS**, **Next.js**, **PostgreSQL (Row-Level Security)**, **Redis (Lua atomic stock)**, and **Redpanda/Outbox** eventing, featuring atomic double-entry accounting (`journal_entries` & `ledger_lines`), payment webhooks, refund reversals, seller payouts, and automated end-to-end smoke verification.
+
+---
+
+## System & Settlement Architecture Diagram
+
+```text
++-----------------------------------------------------------------------------------+
+|                               Client / Storefront                               |
+|        StorefrontWorkbench.tsx & SettlementPanel.tsx (Next.js :3000)              |
+|  [Checkout]  [Simulate Webhook]  [Issue Refund + Stock]  [Settle Seller Payout] |
++-----------------------------------------+-----------------------------------------+
+                                          | HTTP + x-tenant-id
+                                          v
++-----------------------------------------------------------------------------------+
+|                       NestJS Core API (:4000 / AppModule)                         |
+|  TenantResolutionMiddleware -> CheckoutController / LedgerReadController /         |
+|  SettlementController (/webhooks/:provider, /orders/:id/refund, /payouts/seller)  |
++---------+--------------------------------+--------------------------------------+
+          |                                |
+          | Atomic RLS Transaction         | Atomic Lua Stock Release
+          | (TenantDatabase)               | (InventoryService)
+          v                                v
++------------------------------+   +-----------------------+
+|  PostgreSQL (RLS Enforced)   |   |    Redis Hot Stock    |
+|  - order_groups              |   | stock:<tenant>:<sku>  |
+|  - sub_orders                |   +-----------------------+
+|  - journal_entries           |
+|  - ledger_lines (DEBIT/CREDIT)|
+|  - outbox_events             |
++--------------+---------------+
+               |
+               v
+    Outbox / Event Consumers & Go Reconciliation
+```
+
+---
+
+## Double-Entry Settlement Flow Diagram
+
+```text
+1. Order Confirmation (ORDER_CONFIRMED)
+   DEBIT  customer_funds_clearing            <-- Order Total
+   CREDIT seller_payable:<sellerId>          --> Seller Net Share (90%)
+   CREDIT platform_commission_revenue      --> Platform Fee (10%)
+
+2. Order Refund & Reversal (REFUND_ISSUED)
+   DEBIT  seller_payable:<sellerId>          <-- Reverse Seller Share
+   DEBIT  platform_commission_revenue      <-- Reverse Platform Fee
+   CREDIT customer_funds_clearing          --> Return Customer Clearing
+   + Optional: InventoryService.releaseAtomic(...) & outbox_events entry
+
+3. Seller Payout Settlement (PAYOUT_SETTLED)
+   DEBIT  seller_payable:<sellerId>          <-- Settled Payout Amount
+   CREDIT seller_payout_clearing           --> Payout Clearing Account
+   + outbox_events settlement record
+```
+
+---
+
+## Key Components in This Phase
+
+* **`apps/core-api/src/modules/settlement/settlement.service.ts`**: Implements `handlePaymentWebhook`, `refundOrder`, and `settleSellerPayout` inside `TenantDatabase` RLS transactions with `LedgerService.postJournalEntry` and `outbox_events` persistence.
+* **`apps/core-api/src/modules/settlement/settlement.controller.ts`**: Exposes:
+  * `POST /api/v1/webhooks/:provider` (`stripe` / `sslcommerz`)
+  * `POST /api/v1/orders/:orderGroupId/refund`
+  * `POST /api/v1/payouts/seller`
+* **`apps/core-api/src/modules/ledger-read/ledger-read.service.ts`**: Computes pure tenant-wide `debitTotalMinor`, `creditTotalMinor`, `netDeltaMinor`, and `isBalanced` across `ledger_lines` alongside recent orders and entries.
+* **`apps/web/src/components/SettlementPanel.tsx` & `StorefrontWorkbench.tsx`**: Provides UI controls for gateway webhook simulation, order refund with Redis stock restoration, seller payout settlement, and automatic ledger refresh.
+* **`scripts/smoke-e2e.sh` & `docker-compose.override.yml`**: Automates end-to-end verification across checkout, webhook confirmation, ledger balance check, refund + stock restore, and seller payout, plus local Docker Compose overrides.
+
+---
+
+## Database & Accounting Alignment Notes
+
+* **Order Status Check Constraint**: `order_groups.status` allows `'PENDING'`, `'CONFIRMED'`, `'CANCELLED'`, and `'FAILED'`. Refund/cancellation transitions update status to `'CANCELLED'` while recording a `REFUND_ISSUED` journal entry and outbox event.
+* **Tenant Isolation & Balance Integrity**: Every query runs inside a tenant-scoped transaction (`withTenantTransaction`), and aggregate debit/credit totals are summed across all tenant `ledger_lines` so `isBalanced` accurately reflects full ledger equilibrium.
+
+---
+
+## Running & Verifying Locally
+
+1. **Start the application & services**:
+   ```bash
+   yarn dev
+   ```
+   *(Optional Docker override validation)*:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.override.yml config --quiet
+   ```
+
+2. **Run the automated 5-step end-to-end smoke test**:
+   ```bash
+   chmod +x scripts/smoke-e2e.sh
+   ./scripts/smoke-e2e.sh
+   ```
+   Expected output ends with:
+   ```text
+   === SMOKE TEST PASSED ===
+   ```
