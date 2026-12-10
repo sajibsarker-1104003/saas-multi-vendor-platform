@@ -1,10 +1,14 @@
-# Next.js Storefront & Order Console (`apps/web`)
+# Storefront & console (`apps/web`)
 
-Multi-tenant Next.js (App Router) console for testing storefront checkout creation (`POST /api/v1/checkout`), order confirmation (`POST /api/v1/checkout/:id/confirm`), idempotent retries, and tenant presets (`dhakamart` BDT/SSLCommerz and `globalshop` USD/Stripe).
+Next.js storefront: products, cart, checkout, Keycloak login. See `docs/STOREFRONT.md`.
+The old test console is at `/console`.
 
-## Run Locally
+## Run locally (from the repo root)
+
 ```bash
-cd apps/web
-npm install
-npm run dev
+yarn --cwd apps/web dev
 ```
+
+Open http://localhost:3000 (or http://dhakamart.localhost:3000, http://globalshop.localhost:3000).
+Needs core-api on http://localhost:4000 (`NEXT_PUBLIC_CORE_API_URL`) and, for login, Keycloak on
+http://localhost:8081.

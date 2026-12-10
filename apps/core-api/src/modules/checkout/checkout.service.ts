@@ -6,6 +6,13 @@ import { TenantContext } from '../../common/tenant.middleware';
 import { InventoryService, StockLine } from '../inventory/inventory.service';
 import { PaymentGatewayRegistry } from '../payment/payment.service';
 
+
+/** Where the payment page sends the buyer back. STOREFRONT_URL may contain {slug}, e.g. https://{slug}.example.com */
+function storefrontUrl(slug: string): string {
+  const template = process.env.STOREFRONT_URL || 'http://{slug}.localhost:3000';
+  return template.replace('{slug}', slug).replace(/\/$/, '');
+}
+
 export interface CheckoutItemInput {
   sellerId: string;
   sku: string;
@@ -230,9 +237,9 @@ export class CheckoutService {
         currency: tenant.currency,
         customerEmail,
         customerName: customerEmail.split('@')[0],
-        successUrl: `http://${tenant.slug}.localhost:3000/checkout/success`,
-        failUrl: `http://${tenant.slug}.localhost:3000/checkout/fail`,
-        cancelUrl: `http://${tenant.slug}.localhost:3000/checkout/cancel`,
+        successUrl: `${storefrontUrl(tenant.slug)}/checkout/success`,
+        failUrl: `${storefrontUrl(tenant.slug)}/checkout/fail`,
+        cancelUrl: `${storefrontUrl(tenant.slug)}/checkout/cancel`,
       });
     } catch (err) {
       this.logger.error(`createIntent failed for order ${orderGroupId}: ${(err as Error).message}`);
