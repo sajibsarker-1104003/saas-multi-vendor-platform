@@ -59,6 +59,55 @@ services:
     volumes:
       - meili_data:/meili_data
 
+  # Phase 0: Keycloak OIDC (realm import optional; local JWT works without it)
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: mv_keycloak
+    command: start-dev --http-port=8081 --hostname-strict=false
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8081"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # Phase 0: Temporal (dev server — single binary image)
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    container_name: mv_temporal
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=postgres
+      - POSTGRES_PWD=postgres
+      - POSTGRES_SEEDS=postgres
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
+    ports:
+      - "7233:7233"
+    volumes:
+      - temporal_data:/etc/temporal
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    container_name: mv_temporal_ui
+    depends_on:
+      - temporal
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:3000
+    ports:
+      - "8088:8080"
+
   hotpath-go:
     build:
       context: ./services/hotpath-go
@@ -82,12 +131,22 @@ services:
     container_name: mv_core_api
     environment:
       PORT: "4000"
-      HOTPATH_URL: "http://hotpath-go:8088"
+      HOTPATH_URL: "http://hotpath-go:8080"
       DATABASE_URL: "postgres://postgres:postgres@postgres:5432/marketplace?sslmode=disable"
       REDIS_URL: "redis://redis:6379"
       KAFKA_BROKERS: "redpanda:9092"
       MEILISEARCH_HOST: "http://meilisearch:7700"
       MEILISEARCH_API_KEY: "local_master_key_change_me"
+      AUTH_MODE: "local"
+      AUTH_OPTIONAL: "true"
+      AUTH_JWT_SECRET: "local-dev-jwt-secret-change-me"
+      AUTH_JWT_ISSUER: "http://keycloak:8081/realms/platform"
+      AUTH_JWKS_URL: "http://keycloak:8081/realms/platform/protocol/openid-connect/certs"
+      TEMPORAL_ENABLED: "true"
+      TEMPORAL_ADDRESS: "temporal:7233"
+      TEMPORAL_NAMESPACE: "default"
+      TEMPORAL_TASK_QUEUE: "checkout"
+      KAFKA_ENABLED: "true"
     ports:
       - "4000:4000"
     depends_on:
@@ -112,3 +171,4 @@ volumes:
   pg_data:
   redis_data:
   meili_data:
+  temporal_data:

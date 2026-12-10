@@ -1,6 +1,6 @@
 {
   "name": "saas-multi-vendor-platform",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -11,7 +11,9 @@
     "dev": "yarn --cwd apps/core-api dev",
     "relay:dev": "yarn --cwd apps/core-api relay:dev",
     "infra:up": "docker compose up -d",
-    "infra:down": "docker compose down"
+    "infra:down": "docker compose down",
+    "test:isolation": "yarn --cwd apps/core-api test:isolation",
+    "phase0:check": "node scripts/phase0-smoke.mjs"
   },
   "devDependencies": {
     "typescript": "^5.6.3"

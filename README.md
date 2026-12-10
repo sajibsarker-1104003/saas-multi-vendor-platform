@@ -1,5 +1,13 @@
 # Multi-Tenant Commerce Platform — Settlement, Refunds, Payouts & E2E Guide
 
+> **Version 0.3.0 — Phase 0 Foundation complete**
+>
+> Keycloak OIDC + local JWT (`tid` claim), RBAC guards, subdomain/domain tenant resolution (Redis-cached),
+> OpenAPI/Swagger (`/docs`), Temporal client + docker services, Kafka publisher → Redpanda,
+> identity schema (`002_identity_rbac.sql`), CI tenant isolation tests.
+>
+> See [docs/PHASE0_FOUNDATION.md](docs/PHASE0_FOUNDATION.md).
+
 A multi-tenant, event-driven commerce engine built with **NestJS**, **Next.js**, **PostgreSQL (Row-Level Security)**, **Redis (Lua atomic stock)**, and **Redpanda/Outbox** eventing, featuring atomic double-entry accounting (`journal_entries` & `ledger_lines`), payment webhooks, refund reversals, seller payouts, and automated end-to-end smoke verification.
 
 ---

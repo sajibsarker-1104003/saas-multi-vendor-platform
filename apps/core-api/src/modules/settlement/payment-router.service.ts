@@ -19,12 +19,9 @@ export class PaymentRouterService {
   private readonly stripeAdapter: PaymentProviderAdapter;
   private readonly sslCommerzAdapter: PaymentProviderAdapter;
 
-  constructor(
-    stripeAdapter?: PaymentProviderAdapter,
-    sslCommerzAdapter?: PaymentProviderAdapter,
-  ) {
-    this.stripeAdapter = stripeAdapter ?? new StripeSandboxAdapter();
-    this.sslCommerzAdapter = sslCommerzAdapter ?? new SslCommerzSandboxAdapter();
+  constructor() {
+    this.stripeAdapter = new StripeSandboxAdapter();
+    this.sslCommerzAdapter = new SslCommerzSandboxAdapter();
   }
 
   setTenantConfig(config: TenantPaymentConfig): void {

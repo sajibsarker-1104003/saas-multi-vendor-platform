@@ -1,16 +1,25 @@
-import { CheckoutStockController } from "./modules/settlement/checkout-stock.controller";
-import { HotpathClientService } from "./modules/settlement/hotpath-client.service";
-import { ReconciliationService } from "./modules/settlement/reconciliation.service";
-import { VendorFulfillmentService } from "./modules/settlement/vendor-fulfillment.service";
-import { PayoutEligibilityService } from "./modules/settlement/payout-eligibility.service";
-import { ReservationSweeperService } from "./modules/settlement/reservation-sweeper.service";
-import { IdempotentConsumerService } from "./modules/outbox/idempotent-consumer.service";
-import { OutboxRelayService } from "./modules/outbox/outbox-relay.service";
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { Pool } from 'pg';
 import Redis from 'ioredis';
 import { TenantDatabase } from '@platform/database';
+
 import { TenantResolutionMiddleware } from './common/tenant.middleware';
+import { JwtService } from './modules/auth/jwt.service';
+import { AuthGuard } from './modules/auth/auth.guard';
+import { AuthController } from './modules/auth/auth.controller';
+import { HealthController } from './modules/health/health.controller';
+import { TemporalClientService } from './modules/temporal/temporal.client';
+import { KafkaPublisherService } from './modules/events/kafka-publisher.service';
+
+import { CheckoutStockController } from './modules/settlement/checkout-stock.controller';
+import { HotpathClientService } from './modules/settlement/hotpath-client.service';
+import { ReconciliationService } from './modules/settlement/reconciliation.service';
+import { VendorFulfillmentService } from './modules/settlement/vendor-fulfillment.service';
+import { PayoutEligibilityService } from './modules/settlement/payout-eligibility.service';
+import { ReservationSweeperService } from './modules/settlement/reservation-sweeper.service';
+import { IdempotentConsumerService } from './modules/outbox/idempotent-consumer.service';
+import { OutboxRelayService } from './modules/outbox/outbox-relay.service';
 import { InventoryService } from './modules/inventory/inventory.service';
 import { StripePaymentAdapter } from './modules/payment/adapters/stripe.adapter';
 import { SslCommerzPaymentAdapter } from './modules/payment/adapters/sslcommerz.adapter';
@@ -22,14 +31,26 @@ import { LedgerReadService } from './modules/ledger-read/ledger-read.service';
 import { LedgerReadController } from './modules/ledger-read/ledger-read.controller';
 import { SettlementService } from './modules/settlement/settlement.service';
 import { SettlementController } from './modules/settlement/settlement.controller';
+import { CheckoutSagaService } from './modules/settlement/checkout-saga.service';
+import { OutboxInboxService } from './modules/settlement/outbox-inbox.service';
+import { PaymentRouterService } from './modules/settlement/payment-router.service';
+import { LedgerCommissionService } from './modules/settlement/ledger-commission.service';
+import { PayoutReconciliationService } from './modules/settlement/payout-reconciliation.service';
+
+export const PG_POOL = 'PG_POOL';
 
 @Module({
   controllers: [
-    CheckoutStockController,CheckoutController, LedgerReadController, SettlementController],
+    AuthController,
+    HealthController,
+    CheckoutController,
+    CheckoutStockController,
+    LedgerReadController,
+    SettlementController,
+  ],
   providers: [
-    HotpathClientService,
     {
-      provide: Pool,
+      provide: PG_POOL,
       useFactory: () =>
         new Pool({
           connectionString:
@@ -38,14 +59,23 @@ import { SettlementController } from './modules/settlement/settlement.controller
         }),
     },
     {
+      provide: Pool,
+      useExisting: PG_POOL,
+    },
+    {
       provide: TenantDatabase,
       useFactory: (pool: Pool) => new TenantDatabase(pool),
-      inject: [Pool],
+      inject: [PG_POOL],
     },
     {
       provide: Redis,
       useFactory: () => new Redis(process.env.REDIS_URL || 'redis://localhost:6379'),
     },
+    TenantResolutionMiddleware,
+    JwtService,
+    { provide: APP_GUARD, useClass: AuthGuard },
+    TemporalClientService,
+    KafkaPublisherService,
     InventoryService,
     StripePaymentAdapter,
     SslCommerzPaymentAdapter,
@@ -54,6 +84,18 @@ import { SettlementController } from './modules/settlement/settlement.controller
     CheckoutService,
     LedgerReadService,
     SettlementService,
+    HotpathClientService,
+    ReconciliationService,
+    VendorFulfillmentService,
+    PayoutEligibilityService,
+    ReservationSweeperService,
+    IdempotentConsumerService,
+    OutboxRelayService,
+    CheckoutSagaService,
+    OutboxInboxService,
+    PaymentRouterService,
+    LedgerCommissionService,
+    PayoutReconciliationService,
   ],
 })
 export class AppModule implements NestModule {

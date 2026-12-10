@@ -1,0 +1,31 @@
+syntax = "proto3";
+package platform.events.v1;
+
+// Protobuf contracts for future gRPC extraction (Phase 0 documentation artifact).
+// Field numbers align with EventFieldTags in contracts/src/events.ts
+
+message CloudEventEnvelope {
+  string id = 1;
+  string type = 2;
+  string tenant_id = 3;
+  string occurred_at = 4;
+  string version = 5;
+  string trace_id = 6;
+  bytes payload = 7; // JSON payload until typed messages land
+}
+
+message OrderGroupCreated {
+  string order_group_id = 1;
+  string tenant_id = 2;
+  string customer_id = 3;
+  int64 total_amount_minor = 4;
+  string currency = 5;
+  repeated string suborder_ids = 6;
+}
+
+message InventoryReserved {
+  string reservation_id = 1;
+  string tenant_id = 2;
+  string offer_id = 3;
+  int32 quantity = 4;
+}
