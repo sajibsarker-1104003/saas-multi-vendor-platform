@@ -39,6 +39,9 @@ import { PayoutReconciliationService } from './modules/settlement/payout-reconci
 import { SellerKycService } from './modules/sellers/seller-kyc.service';
 import { KycAdminController, SellerController } from './modules/sellers/seller-kyc.controller';
 
+import { CatalogService } from './modules/catalog/catalog.service';
+import { CatalogController, SellerCatalogController } from './modules/catalog/catalog.controller';
+
 export const PG_POOL = 'PG_POOL';
 
 @Module({
@@ -51,6 +54,8 @@ export const PG_POOL = 'PG_POOL';
     SettlementController,
     SellerController,
     KycAdminController,
+    SellerCatalogController,
+    CatalogController,
   ],
   providers: [
     {
@@ -82,6 +87,7 @@ export const PG_POOL = 'PG_POOL';
     KafkaPublisherService,
     InventoryService,
     SellerKycService,
+    CatalogService,
     StripePaymentAdapter,
     SslCommerzPaymentAdapter,
     PaymentGatewayRegistry,

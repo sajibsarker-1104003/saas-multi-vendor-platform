@@ -10,6 +10,18 @@ export interface CheckoutItemInput {
   sellerId: string;
   sku: string;
   qty: number;
+  /**
+   * Optional: the price the buyer saw. The charged price always comes from the offer in the
+   * database; if this is sent and differs, checkout answers 409 PRICE_CHANGED instead of charging.
+   */
+  unitPriceMinor?: number;
+}
+
+/** A cart line with its price, commission rate and seller checked against the catalog. */
+interface PricedItem {
+  sellerId: string;
+  sku: string;
+  qty: number;
   unitPriceMinor: number;
 }
 
@@ -40,10 +52,57 @@ export class CheckoutService {
       if (!Number.isInteger(item.qty) || item.qty <= 0) {
         throw new BadRequestException(`qty must be a positive integer (sku ${item.sku})`);
       }
-      if (!Number.isInteger(item.unitPriceMinor) || item.unitPriceMinor < 0) {
+      if (item.unitPriceMinor !== undefined && (!Number.isInteger(item.unitPriceMinor) || item.unitPriceMinor < 0)) {
         throw new BadRequestException(`unitPriceMinor must be a non-negative integer (sku ${item.sku})`);
       }
     }
+  }
+
+  /**
+   * Prices the cart from the catalog (offers), and checks every line can be sold:
+   * the offer exists and is active, its product is active, its seller is KYC-verified,
+   * and it is priced in the store's currency. Runs BEFORE any stock is reserved.
+   */
+  private async priceCart(tenant: TenantContext, items: CheckoutItemInput[]) {
+    const { rows } = await this.tenantDb.withTenantTransaction(tenant.id, (client) =>
+      client.query(
+        `SELECT o.seller_id, o.sku, o.price_minor, o.currency, o.status AS offer_status,
+                p.status AS product_status, s.kyc_status, s.commission_bps
+         FROM offers o
+         JOIN products p ON p.tenant_id = o.tenant_id AND p.id = o.product_id
+         JOIN sellers s ON s.tenant_id = o.tenant_id AND s.id = o.seller_id
+         WHERE o.tenant_id = $1
+           AND (o.seller_id, o.sku) IN (SELECT * FROM unnest($2::uuid[], $3::text[]))`,
+        [tenant.id, items.map((i) => i.sellerId), items.map((i) => i.sku)],
+      ),
+    );
+    const offerOf = new Map(rows.map((r: any) => [`${r.seller_id}:${r.sku}`, r]));
+    const commissionBpsBySeller = new Map<string, number>();
+    const priced: PricedItem[] = [];
+    for (const item of items) {
+      const o: any = offerOf.get(`${item.sellerId}:${item.sku}`);
+      if (!o) throw new BadRequestException(`Not for sale in this store: seller ${item.sellerId}, SKU ${item.sku}`);
+      if (o.kyc_status !== 'VERIFIED') throw new ConflictException(`Seller not verified yet: ${item.sellerId}`);
+      if (o.offer_status !== 'ACTIVE' || o.product_status !== 'ACTIVE') {
+        throw new ConflictException(`SKU ${item.sku} is no longer available`);
+      }
+      if (o.currency !== tenant.currency) {
+        throw new ConflictException(`SKU ${item.sku} is priced in ${o.currency}, this store sells in ${tenant.currency}`);
+      }
+      const price = Number(o.price_minor);
+      if (item.unitPriceMinor !== undefined && item.unitPriceMinor !== price) {
+        throw new ConflictException({
+          error: 'PRICE_CHANGED',
+          message: `Price of SKU ${item.sku} is now ${price} (you saw ${item.unitPriceMinor})`,
+          sku: item.sku,
+          sellerId: item.sellerId,
+          unitPriceMinor: price,
+        });
+      }
+      commissionBpsBySeller.set(item.sellerId, Number(o.commission_bps));
+      priced.push({ sellerId: item.sellerId, sku: item.sku, qty: item.qty, unitPriceMinor: price });
+    }
+    return { priced, commissionBpsBySeller };
   }
 
   async initiateCheckout(
@@ -63,6 +122,10 @@ export class CheckoutService {
         `Cart exceeds tenant limit of ${tenant.maxSellersPerCart} sellers`,
       );
     }
+
+    // Prices, sellers and availability come from the catalog, never from the buyer.
+    const { priced, commissionBpsBySeller } = await this.priceCart(tenant, items);
+    items = priced;
 
     // Each line gets its order_items id now: it doubles as the hotpath-go reservation id.
     const lines: StockLine[] = items.map((i) => ({
@@ -87,29 +150,12 @@ export class CheckoutService {
     }
 
     const orderGroupId = uuidv7();
-    const totalAmountMinor = items.reduce((sum, i) => sum + i.unitPriceMinor * i.qty, 0);
+    const totalAmountMinor = priced.reduce((sum, i) => sum + i.unitPriceMinor * i.qty, 0);
 
     try {
       await this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
-        // Each seller's current rate is copied onto its sub-order: later rate changes
-        // never alter what this order owes.
-        const sellerRes = await client.query(
-          `SELECT id, commission_bps, kyc_status FROM sellers WHERE tenant_id = $1 AND id = ANY($2::uuid[])`,
-          [tenant.id, [...distinctSellers]],
-        );
-        const commissionBpsBySeller = new Map<string, number>(
-          sellerRes.rows.map((r) => [String(r.id), Number(r.commission_bps)]),
-        );
-        const unknown = [...distinctSellers].filter((id) => !commissionBpsBySeller.has(id));
-        if (unknown.length > 0) {
-          throw new BadRequestException(`Unknown seller(s) for this store: ${unknown.join(', ')}`);
-        }
-        // Only KYC-verified stores can sell. (Their reserved stock is given back by the catch below.)
-        const unverified = sellerRes.rows.filter((r) => r.kyc_status !== 'VERIFIED').map((r) => String(r.id));
-        if (unverified.length > 0) {
-          throw new ConflictException(`Seller(s) not verified yet: ${unverified.join(', ')}`);
-        }
-
+        // Each seller's rate (read with the prices above) is copied onto its sub-order:
+        // later rate changes never alter what this order owes.
         await client.query(
           `INSERT INTO order_groups (id, tenant_id, idempotency_key, customer_email, total_amount_minor, currency, status, payment_provider)
            VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7)`,
@@ -125,7 +171,7 @@ export class CheckoutService {
         );
 
         const sellerTotals = new Map<string, number>();
-        for (const item of items) {
+        for (const item of priced) {
           const current = sellerTotals.get(item.sellerId) || 0;
           sellerTotals.set(item.sellerId, current + item.unitPriceMinor * item.qty);
         }
@@ -143,7 +189,7 @@ export class CheckoutService {
           );
         }
 
-        for (const [idx, item] of items.entries()) {
+        for (const [idx, item] of priced.entries()) {
           await client.query(
             `INSERT INTO order_items (id, tenant_id, order_group_id, sub_order_id, seller_id, sku, qty, unit_price_minor, stock_status)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'RESERVED')`,

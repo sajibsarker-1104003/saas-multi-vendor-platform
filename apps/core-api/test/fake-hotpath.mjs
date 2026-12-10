@@ -46,6 +46,22 @@ export function fakeHotpath({ down = false } = {}) {
       stock.set(key, (stock.get(key) ?? 0) + quantity);
       return answer(true, key);
     },
+    async adjustStock({ reservationId, tenantId, offerId, quantity }) {
+      calls.push(["adjust", reservationId]);
+      if (down) return { reserved: false, fallbackUsed: false, remainingStock: 0, reason: "HOTPATH_UNAVAILABLE" };
+      const key = `${tenantId}:${offerId}`;
+      if (restocks.has(`${tenantId}:adjust:${reservationId}`)) return answer(true, key, "IDEMPOTENT_REPLAY");
+      const cur = stock.get(key) ?? 0;
+      if (cur + quantity < 0) return answer(false, key, "INSUFFICIENT_STOCK");
+      restocks.add(`${tenantId}:adjust:${reservationId}`);
+      stock.set(key, cur + quantity);
+      return answer(true, key);
+    },
+    async getStock({ tenantId, offerId }) {
+      if (down) return { reserved: false, fallbackUsed: false, remainingStock: 0, reason: "HOTPATH_UNAVAILABLE" };
+      const key = `${tenantId}:${offerId}`;
+      return stock.has(key) ? answer(true, key) : answer(false, key, "UNKNOWN_OFFER");
+    },
     /** Pretend a reservation already exists (an order placed before this test). */
     preReserve(tenantId, reservationId, offerId, qty) {
       reservations.set(`${tenantId}:${reservationId}`, { offerId, qty });

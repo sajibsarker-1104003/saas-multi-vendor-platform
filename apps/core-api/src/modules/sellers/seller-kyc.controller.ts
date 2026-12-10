@@ -19,7 +19,7 @@ import { KycInput, SellerKycService } from './seller-kyc.service';
  * These routes always need a real login, even with AUTH_OPTIONAL=true (that flag lets
  * requests with no token through the guard, roles included), and a tenant.
  */
-function caller(req: Request) {
+export function caller(req: Request) {
   if (!req.user?.sub) throw new UnauthorizedException('Login required');
   if (!req.tenant) throw new BadRequestException('Unknown store');
   return { tenant: req.tenant, user: req.user };

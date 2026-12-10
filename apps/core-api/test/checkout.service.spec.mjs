@@ -9,13 +9,28 @@ const SELLER_A = "018f45a0-9c12-7000-85f2-984e1b8c9999";
 const SELLER_B = "018f45a0-9c12-7000-85f2-984e1b8c8888";
 
 /** Fake hotpath-go (same rules as the Lua scripts) and a fake DB that records rows. */
-function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, unverified = [], intentFails = false, hotpathDown = false } = {}) {
+/** The catalog: SKU -> price. Every seller in `sellers` offers every SKU here. */
+const PRICES = { "SKU-1": 1000, "SKU-2": 3333 };
+
+function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, unverified = [], inactive = [], prices = PRICES, intentFails = false, hotpathDown = false } = {}) {
   const hotpath = fakeHotpath({ down: hotpathDown });
   const db = { orders: [], subOrders: [], items: [], outbox: [] };
   const client = {
     async query(sql, params = []) {
-      if (sql.includes("FROM sellers")) {
-        const rows = params[1].filter((id) => id in sellers).map((id) => ({ id, commission_bps: sellers[id], kyc_status: unverified.includes(id) ? "PENDING" : "VERIFIED" }));
+      if (sql.includes("FROM offers o")) {
+        db.priceReads = (db.priceReads ?? 0) + 1;
+        const rows = params[1]
+          .map((seller_id, i) => ({ seller_id, sku: params[2][i] }))
+          .filter((r) => r.seller_id in sellers && r.sku in prices)
+          .map((r) => ({
+            ...r,
+            price_minor: String(prices[r.sku]), // pg returns BIGINT as a string
+            currency: "BDT",
+            offer_status: inactive.includes(r.sku) ? "INACTIVE" : "ACTIVE",
+            product_status: "ACTIVE",
+            kyc_status: unverified.includes(r.seller_id) ? "PENDING" : "VERIFIED",
+            commission_bps: sellers[r.seller_id],
+          }));
         return { rows, rowCount: rows.length };
       }
       if (sql.includes("INSERT INTO order_groups")) { db.orders.push({ id: params[0], status: "PENDING", total: params[4] }); return { rowCount: 1 }; }
@@ -103,7 +118,7 @@ test("payment provider failure -> 502, order FAILED, reserved stock given back",
   assert.ok(db.outbox.includes("ORDER_CANCELLED"));
 });
 
-test("unknown seller -> 400, nothing saved, Redis reservation returned", async () => {
+test("unknown seller -> 400, nothing saved, no stock touched", async () => {
   const { service, db, stock, key } = setup({ sellers: { [SELLER_A]: 1000 } });
   stock.set(key(SELLER_A, "SKU-1"), 10);
   stock.set(key(SELLER_B, "SKU-2"), 10);
@@ -161,4 +176,36 @@ test("a seller whose KYC is not verified cannot sell: 409, nothing saved, stock 
   assert.equal(db.orders.length, 0);
   assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
   assert.equal(stock.get(key(SELLER_B, "SKU-2")), 10);
+});
+
+test("the price charged comes from the catalog, not from the buyer", async () => {
+  const { service, db, stock, key } = setup();
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  // The buyer sends no price at all: still charged the catalog price.
+  const r = await service.initiateCheckout(TENANT, "idem-9", "b@x.com", [{ sellerId: SELLER_A, sku: "SKU-1", qty: 3 }]);
+  assert.equal(r.totalAmountMinor, 3000);
+  assert.equal(db.orders[0].total, 3000);
+});
+
+test("a buyer-sent price that differs -> 409 PRICE_CHANGED, before any stock is taken", async () => {
+  const { service, db, stock, key } = setup();
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  await assert.rejects(
+    () => service.initiateCheckout(TENANT, "idem-10", "b@x.com", [{ sellerId: SELLER_A, sku: "SKU-1", qty: 1, unitPriceMinor: 1 }]),
+    (e) => e.getStatus?.() === 409 && e.getResponse().error === "PRICE_CHANGED" && e.getResponse().unitPriceMinor === 1000,
+  );
+  assert.equal(db.orders.length, 0);
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
+});
+
+test("an inactive offer or an unknown SKU cannot be bought", async () => {
+  const { service, stock, key } = setup({ inactive: ["SKU-2"] });
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  stock.set(key(SELLER_B, "SKU-2"), 10);
+  await assert.rejects(() => service.initiateCheckout(TENANT, "idem-11", "b@x.com", items), (e) => e.getStatus?.() === 409);
+  await assert.rejects(
+    () => service.initiateCheckout(TENANT, "idem-12", "b@x.com", [{ sellerId: SELLER_A, sku: "NOPE", qty: 1 }]),
+    (e) => e.getStatus?.() === 400,
+  );
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
 });

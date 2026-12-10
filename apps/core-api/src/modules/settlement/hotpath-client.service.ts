@@ -38,8 +38,18 @@ export class HotpathClientService {
     return this.postStock("/restock", input);
   }
 
+  /** Seller stock correction. reservationId = idempotency key, quantity = signed delta. */
+  async adjustStock(input: HotpathReserveInput): Promise<HotpathReservationResult> {
+    return this.postStock("/adjust", input);
+  }
+
+  /** Read current stock. reserved=false + UNKNOWN_OFFER when the offer was never stocked. */
+  async getStock(input: Omit<HotpathReserveInput, "quantity">): Promise<HotpathReservationResult> {
+    return this.postStock("/stock", { ...input, quantity: 0 });
+  }
+
   private async postStock(
-    path: "/reserve" | "/release" | "/commit" | "/restock",
+    path: "/reserve" | "/release" | "/commit" | "/restock" | "/adjust" | "/stock",
     input: HotpathReserveInput,
   ): Promise<HotpathReservationResult> {
     const controller = new AbortController();

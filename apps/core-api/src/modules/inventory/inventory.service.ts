@@ -121,4 +121,31 @@ export class InventoryService {
     }
     return res;
   }
+
+  /**
+   * A seller adds (+) or removes (-) stock. requestId makes a retried request count once.
+   * Returns the new stock. 409 when removing more than is on sale, 503 when hotpath is down.
+   */
+  async adjust(tenantId: string, sellerId: string, sku: string, delta: number, requestId: string): Promise<number> {
+    const res = await this.hotpath.adjustStock({
+      reservationId: `stock-adjust:${sellerId}:${requestId}`,
+      tenantId,
+      offerId: offerIdOf(sellerId, sku),
+      quantity: delta,
+    });
+    if (res.reserved) return res.remainingStock;
+    if (res.reason === 'INSUFFICIENT_STOCK') {
+      throw new ConflictException(`Only ${res.remainingStock} of SKU ${sku} on sale; cannot remove ${-delta}`);
+    }
+    this.logger.error(`Stock adjust failed for ${sellerId}:${sku}: ${res.reason}`);
+    throw new ServiceUnavailableException('Stock service unavailable, please retry');
+  }
+
+  /** Units on sale now; 0 when never stocked; null when hotpath cannot be reached (unknown). */
+  async available(tenantId: string, sellerId: string, sku: string): Promise<number | null> {
+    const res = await this.hotpath.getStock({ tenantId, offerId: offerIdOf(sellerId, sku) });
+    if (res.reserved) return res.remainingStock;
+    if (res.reason === 'UNKNOWN_OFFER') return 0;
+    return null;
+  }
 }
