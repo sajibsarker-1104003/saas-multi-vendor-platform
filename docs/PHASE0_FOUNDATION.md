@@ -21,7 +21,8 @@ Risk gate: **Zero cross-tenant data leaks in automated CI isolation tests.**
 
 ```bash
 docker compose up -d postgres redis redpanda keycloak temporal temporal-ui
-# apply migrations if volume is fresh (init scripts mount migrations/)
+yarn db:migrate          # applies pending migrations once each (see docs/DATABASE_MIGRATIONS.md)
+yarn db:seed             # demo sellers (dev only)
 yarn --cwd packages/contracts build
 yarn --cwd apps/core-api dev
 

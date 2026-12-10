@@ -8,6 +8,8 @@
   ],
   "scripts": {
     "build": "yarn --cwd packages/contracts build && yarn --cwd packages/database build && yarn --cwd apps/core-api build",
+    "db:migrate": "node packages/database/scripts/migrate.mjs",
+    "db:seed": "node packages/database/scripts/migrate.mjs --seed",
     "dev": "yarn --cwd apps/core-api dev",
     "relay:dev": "yarn --cwd apps/core-api relay:dev",
     "infra:up": "docker compose up -d",
