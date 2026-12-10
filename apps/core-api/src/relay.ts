@@ -1,3 +1,4 @@
+import './load-env'; // must stay the first import
 import 'reflect-metadata';
 import { Pool } from 'pg';
 import { Kafka } from 'kafkajs';
