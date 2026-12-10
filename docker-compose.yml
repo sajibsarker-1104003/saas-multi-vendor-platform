@@ -64,8 +64,14 @@ services:
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
     container_name: mv_keycloak
-    command: start-dev --http-port=8081 --hostname-strict=false
+    # Imports infra/keycloak/import/platform-realm.json on first start (skipped if the realm exists).
+    command: start-dev --http-port=8081 --import-realm
+    volumes:
+      - ./infra/keycloak/import:/opt/keycloak/data/import:ro
     environment:
+      # Fixed public address: tokens always say iss=http://localhost:8081/realms/platform, whether
+      # the browser or a container asked for them, so AUTH_JWT_ISSUER can be one exact value.
+      KC_HOSTNAME: "http://localhost:8081"
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: admin
       KEYCLOAK_ADMIN: admin
@@ -145,7 +151,7 @@ services:
       AUTH_MODE: "local"
       AUTH_OPTIONAL: "true"
       AUTH_JWT_SECRET: "local-dev-jwt-secret-change-me"
-      AUTH_JWT_ISSUER: "http://keycloak:8081/realms/platform"
+      AUTH_JWT_ISSUER: "http://localhost:8081/realms/platform"
       AUTH_JWKS_URL: "http://keycloak:8081/realms/platform/protocol/openid-connect/certs"
       TEMPORAL_ENABLED: "true"
       TEMPORAL_ADDRESS: "temporal:7233"

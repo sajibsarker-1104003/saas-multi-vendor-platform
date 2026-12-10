@@ -51,3 +51,18 @@ panels rely on this). Requests WITH a token are always checked.
 - Keycloak realm `platform`, client with a `tid` mapper and the platform roles.
 - `NODE_ENV=production AUTH_MODE=oidc AUTH_JWKS_URL=... AUTH_JWT_ISSUER=...` (+ `AUTH_JWT_AUDIENCE`).
 - `KYC_HMAC_SECRET` set (the API refuses to start without it in production).
+
+## Real login (Keycloak)
+
+`infra/keycloak/README.md` has the realm, demo users and settings. The web app has a **Log in**
+button (top right): it sends the browser to Keycloak and back to `/auth/callback`
+(authorization code + PKCE). Every panel then sends `Authorization: Bearer <token>`; tokens refresh
+on their own (access token lives 5 minutes) and disappear when the tab closes.
+
+Tested end to end with Keycloak 26 + the API in `AUTH_MODE=oidc`, `AUTH_OPTIONAL=false`:
+logged out → ledger 401; DhakaMart admin → 200, same token on GlobalShop → 403; buyer → 403;
+expired access token → refreshed, still 200; a buyer trying to set their own `tid` through
+Keycloak's account API → refused.
+
+Known limit: tokens sit in `sessionStorage`, readable by any script on the page. Fine while the app
+loads no third-party scripts; a server-side session (BFF) is the stronger option later.

@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { TENANTS, TenantConfig, formatMinorAmount } from "@/lib/tenant";
+import { authHeaders } from "@/lib/auth";
 import LedgerOverviewPanel from "./LedgerOverviewPanel";
 import SettlementPanel from "./SettlementPanel";
 
@@ -70,6 +71,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          ...(await authHeaders()), // logged-in user's token, if any
           "x-tenant-id": tenant.tenantId,
           "Idempotency-Key": idempotencyKey.trim() || `ui-chk-${Date.now()}`,
         },
@@ -144,6 +146,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          ...(await authHeaders()), // logged-in user's token, if any
           "x-tenant-id": tenant.tenantId,
         },
         body: JSON.stringify({

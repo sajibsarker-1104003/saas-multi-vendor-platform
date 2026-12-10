@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { TenantConfig, formatMinorAmount } from "@/lib/tenant";
+import { authHeaders } from "@/lib/auth";
 
 interface Props {
   tenant: TenantConfig;
@@ -34,6 +35,7 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          ...(await authHeaders()), // logged-in user's token, if any
           "x-tenant-id": tenant.tenantId,
           "Idempotency-Key": `ui-settle-${Date.now()}`,
         },

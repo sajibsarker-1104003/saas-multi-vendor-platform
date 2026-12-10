@@ -1,6 +1,7 @@
 import { headers } from "next/headers";
 import { TENANTS, resolveTenantFromHost } from "@/lib/tenant";
 import StorefrontWorkbench from "@/components/StorefrontWorkbench";
+import AuthBar from "@/components/AuthBar";
 
 export default async function HomePage() {
   const hdrs = await headers();
@@ -22,6 +23,7 @@ export default async function HomePage() {
         <div style={{ textAlign: "right", fontSize: "13px", color: "#94a3b8" }}>
           <div>API Base: <code>/api/v1/checkout</code></div>
           <div>Tenants: <code>{TENANTS.dhakamart.host}</code> | <code>{TENANTS.globalshop.host}</code></div>
+          <div style={{ marginTop: "8px" }}><AuthBar /></div>
         </div>
       </header>
 

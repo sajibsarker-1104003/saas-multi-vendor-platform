@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { TenantConfig, formatMinorAmount } from "@/lib/tenant";
+import { authHeaders } from "@/lib/auth";
 
 interface OrderSummaryRow {
   orderGroupId: string;
@@ -63,6 +64,7 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
       const res = await fetch(`${apiBaseUrl}/api/v1/ledger/overview?limit=15`, {
         method: "GET",
         headers: {
+          ...(await authHeaders()), // logged-in user's token, if any
           "x-tenant-id": tenant.tenantId,
         },
         cache: "no-store",
