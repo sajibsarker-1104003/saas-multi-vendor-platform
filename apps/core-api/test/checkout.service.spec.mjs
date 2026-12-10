@@ -1,0 +1,135 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CheckoutService, splitCommission } from "../dist/modules/checkout/checkout.service.js";
+import { InventoryService } from "../dist/modules/inventory/inventory.service.js";
+
+const TENANT = { id: "018f45a0-9c12-7000-85f2-984e1b8c01aa", slug: "dhakamart", currency: "BDT", paymentProvider: "sslcommerz", maxSellersPerCart: 20 };
+const SELLER_A = "018f45a0-9c12-7000-85f2-984e1b8c9999";
+const SELLER_B = "018f45a0-9c12-7000-85f2-984e1b8c8888";
+
+/** Fake Redis with real reserve/release semantics, and a fake DB that records rows. */
+function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, intentFails = false } = {}) {
+  const stock = new Map();
+  const redis = {
+    async eval(_lua, _n, key, qty) {
+      const cur = stock.has(key) ? stock.get(key) : -1;
+      if (cur < Number(qty)) return -1;
+      stock.set(key, cur - Number(qty));
+      return cur - Number(qty);
+    },
+    async incrby(key, qty) { stock.set(key, (stock.get(key) ?? 0) + Number(qty)); return stock.get(key); },
+  };
+  const db = { orders: [], subOrders: [], items: [], outbox: [] };
+  const client = {
+    async query(sql, params = []) {
+      if (sql.includes("FROM sellers")) {
+        const rows = params[1].filter((id) => id in sellers).map((id) => ({ id, commission_bps: sellers[id] }));
+        return { rows, rowCount: rows.length };
+      }
+      if (sql.includes("INSERT INTO order_groups")) { db.orders.push({ id: params[0], status: "PENDING", total: params[4] }); return { rowCount: 1 }; }
+      if (sql.includes("INSERT INTO sub_orders")) {
+        db.subOrders.push({ id: params[0], seller_id: params[3], subtotal: params[4], bps: params[5], commission: params[6], net: params[7] });
+        return { rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO order_items")) {
+        db.items.push({ sub_order_id: params[3], seller_id: params[4], sku: params[5], qty: params[6], stock_status: "RESERVED" });
+        return { rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO outbox_events")) { db.outbox.push(params[2]); return { rowCount: 1 }; }
+      if (sql.includes("UPDATE order_groups SET status = 'FAILED'")) {
+        const o = db.orders.find((x) => x.id === params[0] && x.status === "PENDING");
+        if (o) o.status = "FAILED";
+        return { rowCount: o ? 1 : 0 };
+      }
+      if (sql.includes("UPDATE order_items SET stock_status")) {
+        const rows = db.items.filter((i) => i.stock_status === "RESERVED");
+        for (const i of rows) i.stock_status = params[0];
+        return { rows: rows.map((i) => ({ seller_id: i.seller_id, sku: i.sku, qty: i.qty })), rowCount: rows.length };
+      }
+      if (sql.includes("UPDATE order_groups SET provider_intent_id")) return { rowCount: 1 };
+      throw new Error(`fake db: unhandled SQL ${sql}`);
+    },
+  };
+  // Like a real transaction: if fn throws, nothing it wrote is kept.
+  const tenantDb = {
+    async withTenantTransaction(_t, fn) {
+      const snapshot = JSON.stringify(db);
+      try { return await fn(client); } catch (err) { Object.assign(db, JSON.parse(snapshot)); throw err; }
+    },
+  };
+  const adapter = {
+    async createIntent() {
+      if (intentFails) throw new Error("gateway down");
+      return { provider: "sslcommerz", providerIntentId: "sess_1", status: "REQUIRES_ACTION", redirectUrl: "https://x" };
+    },
+  };
+  const service = new CheckoutService(tenantDb, new InventoryService(redis), { getAdapter: () => adapter });
+  const key = (seller, sku) => `stock:${TENANT.id}:${seller}:${sku}`;
+  return { service, db, stock, key };
+}
+
+const items = [
+  { sellerId: SELLER_A, sku: "SKU-1", qty: 2, unitPriceMinor: 1000 },
+  { sellerId: SELLER_B, sku: "SKU-2", qty: 1, unitPriceMinor: 3333 },
+];
+
+test("splitCommission floors the platform's cut and gives the remainder to the seller", () => {
+  assert.deepEqual(splitCommission(3333, 1500), { commissionMinor: 499, sellerNetMinor: 2834 });
+  assert.deepEqual(splitCommission(1000, 0), { commissionMinor: 0, sellerNetMinor: 1000 });
+});
+
+test("checkout snapshots each seller's own commission rate and records order items", async () => {
+  const { service, db, stock, key } = setup();
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  stock.set(key(SELLER_B, "SKU-2"), 10);
+
+  const res = await service.initiateCheckout(TENANT, "idem-1", "b@x.com", items);
+
+  assert.equal(res.totalAmountMinor, 5333);
+  const a = db.subOrders.find((s) => s.seller_id === SELLER_A);
+  const b = db.subOrders.find((s) => s.seller_id === SELLER_B);
+  assert.deepEqual([a.bps, a.commission, a.net], [1000, 200, 1800]);
+  assert.deepEqual([b.bps, b.commission, b.net], [1500, 499, 2834]);
+  assert.equal(db.items.length, 2);
+  assert.ok(db.items.every((i) => i.stock_status === "RESERVED"));
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 8);
+});
+
+test("payment provider failure -> 502, order FAILED, reserved stock given back", async () => {
+  const { service, db, stock, key } = setup({ intentFails: true });
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  stock.set(key(SELLER_B, "SKU-2"), 10);
+
+  await assert.rejects(() => service.initiateCheckout(TENANT, "idem-2", "b@x.com", items), (e) => e.getStatus?.() === 502);
+
+  assert.equal(db.orders[0].status, "FAILED");
+  assert.ok(db.items.every((i) => i.stock_status === "RELEASED"));
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
+  assert.equal(stock.get(key(SELLER_B, "SKU-2")), 10);
+  assert.ok(db.outbox.includes("ORDER_CANCELLED"));
+});
+
+test("unknown seller -> 400, nothing saved, Redis reservation returned", async () => {
+  const { service, db, stock, key } = setup({ sellers: { [SELLER_A]: 1000 } });
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  stock.set(key(SELLER_B, "SKU-2"), 10);
+
+  await assert.rejects(() => service.initiateCheckout(TENANT, "idem-3", "b@x.com", items), (e) => e.getStatus?.() === 400);
+
+  assert.equal(db.orders.length, 0);
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
+  assert.equal(stock.get(key(SELLER_B, "SKU-2")), 10);
+});
+
+test("bad quantities are rejected before any stock is touched", async () => {
+  const { service, stock, key } = setup();
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+
+  for (const qty of [0, -1, 1.5]) {
+    await assert.rejects(
+      () => service.initiateCheckout(TENANT, "idem-4", "b@x.com", [{ sellerId: SELLER_A, sku: "SKU-1", qty, unitPriceMinor: 100 }]),
+      (e) => e.getStatus?.() === 400,
+    );
+  }
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
+});

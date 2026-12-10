@@ -9,7 +9,7 @@ import {
   WebhookVerificationResult,
 } from '@platform/contracts';
 import { TenantContext } from '../../common/tenant.middleware';
-import { InventoryService } from '../inventory/inventory.service';
+import { InventoryService, StockLine } from '../inventory/inventory.service';
 import { LedgerPostingLine, LedgerService } from '../ledger/ledger.service';
 import { PaymentGatewayRegistry } from '../payment/payment.service';
 
@@ -29,6 +29,9 @@ export interface WebhookResponse {
   journalId?: string;
   reason?: string;
 }
+
+/** Internal result: lines whose stock must go back to Redis once the transaction has committed. */
+type Outcome = WebhookResponse & { restock?: StockLine[] };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -92,7 +95,7 @@ export class SettlementService {
     if (!verified.orderGroupId || !UUID_RE.test(verified.orderGroupId)) return ignored('MISSING_ORDER_METADATA');
 
     const tenantId = verified.tenantId;
-    return this.tenantDb.withTenantTransaction(tenantId, async (client) => {
+    const outcome = await this.tenantDb.withTenantTransaction(tenantId, async (client): Promise<Outcome> => {
       const tenant = await this.loadActiveTenant(client, tenantId);
       if (!tenant) return ignored('UNKNOWN_OR_INACTIVE_TENANT');
 
@@ -111,6 +114,14 @@ export class SettlementService {
       const result = await this.applyPaymentOutcome(client, tenant, provider, verified, true);
       return { ...result, eventId: verified.eventId };
     });
+    return this.finish(tenantId, outcome);
+  }
+
+  /** Runs after COMMIT: gives released stock back in Redis, then strips internal fields. */
+  private async finish(tenantId: string, outcome: Outcome): Promise<WebhookResponse> {
+    const { restock, ...response } = outcome;
+    if (restock?.length) await this.inventory.restock(tenantId, restock);
+    return response;
   }
 
   /**
@@ -134,7 +145,7 @@ export class SettlementService {
           ? 'FAILED'
           : 'SUCCEEDED';
 
-    return this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
+    const outcome = await this.tenantDb.withTenantTransaction(tenant.id, async (client): Promise<Outcome> => {
       const order = await client.query(
         `SELECT total_amount_minor, currency FROM order_groups WHERE id = $1 AND tenant_id = $2`,
         [input.orderGroupId, tenant.id],
@@ -162,6 +173,7 @@ export class SettlementService {
         false,
       );
     });
+    return this.finish(tenant.id, outcome);
   }
 
   private async applyPaymentOutcome(
@@ -170,7 +182,7 @@ export class SettlementService {
     provider: PaymentGatewayName,
     event: WebhookVerificationResult,
     enforceProvider: boolean,
-  ): Promise<WebhookResponse> {
+  ): Promise<Outcome> {
     const orderGroupId = event.orderGroupId!;
     const orderRes = await client.query(
       `SELECT id, total_amount_minor, currency, status, payment_provider
@@ -239,7 +251,9 @@ export class SettlementService {
       await this.insertOutbox(client, tenant.id, 'ORDER_CANCELLED', orderGroupId, {
         orderGroupId, provider, eventType: event.eventType, status: event.status,
       });
-      return { ...base, status: event.status };
+      // The customer didn't pay: the held stock goes back on sale (Redis, after commit).
+      const restock = await this.inventory.settleReservedItems(client, tenant.id, orderGroupId, 'RELEASED');
+      return { ...base, status: event.status, restock };
     }
 
     if (event.status === 'REFUNDED') {
@@ -280,8 +294,10 @@ export class SettlementService {
     provider: string,
     eventType: string,
   ): Promise<string> {
+    // Commission was fixed per sub-order at checkout (sub_orders.commission_bps snapshot).
     const subRes = await client.query(
-      `SELECT seller_id, subtotal_minor FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
+      `SELECT seller_id, subtotal_minor, commission_minor, seller_net_minor
+       FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
       [orderGroupId, tenant.id],
     );
 
@@ -295,19 +311,15 @@ export class SettlementService {
 
     let allocatedCredits = 0;
     for (const row of subRes.rows) {
-      const subAmt = Number(row.subtotal_minor || 0);
-      const commission = Math.floor(subAmt * 0.1);
-      const sellerShare = subAmt - commission;
-      lines.push({
-        accountCode: `seller_payable:${row.seller_id}`,
-        direction: 'CREDIT',
-        amountMinor: sellerShare,
-      });
-      lines.push({
-        accountCode: 'platform_commission_revenue',
-        direction: 'CREDIT',
-        amountMinor: commission,
-      });
+      const commission = Number(row.commission_minor || 0);
+      const sellerShare = Number(row.seller_net_minor || 0);
+      // Ledger lines must be > 0, so a 0% (or 100%) rate simply skips that line.
+      if (sellerShare > 0) {
+        lines.push({ accountCode: `seller_payable:${row.seller_id}`, direction: 'CREDIT', amountMinor: sellerShare });
+      }
+      if (commission > 0) {
+        lines.push({ accountCode: 'platform_commission_revenue', direction: 'CREDIT', amountMinor: commission });
+      }
       allocatedCredits += sellerShare + commission;
     }
 
@@ -339,6 +351,13 @@ export class SettlementService {
        WHERE id = $1 AND tenant_id = $2`,
       [orderGroupId, tenant.id],
     );
+    await client.query(
+      `UPDATE sub_orders SET status = 'CONFIRMED', updated_at = NOW()
+       WHERE order_group_id = $1 AND tenant_id = $2`,
+      [orderGroupId, tenant.id],
+    );
+    // Paid: the reservation becomes a real sale (Redis was already decremented at checkout).
+    await this.inventory.settleReservedItems(client, tenant.id, orderGroupId, 'COMMITTED');
 
     await this.insertOutbox(client, tenant.id, DomainEventType.ORDER_CONFIRMED, orderGroupId, {
       orderGroupId, journalId, provider, eventType,
@@ -481,8 +500,10 @@ export class SettlementService {
   ): Promise<string | null> {
     if (totalAmountMinor <= 0) return null;
 
+    // Reverse exactly what confirmation posted: the stored per-sub-order split, not today's rate.
     const subRes = await client.query(
-      `SELECT seller_id, subtotal_minor FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
+      `SELECT seller_id, commission_minor, seller_net_minor
+       FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
       [orderGroupId, tenantId],
     );
 
@@ -490,19 +511,14 @@ export class SettlementService {
     let totalDebits = 0;
 
     for (const row of subRes.rows) {
-      const subAmt = Number(row.subtotal_minor || 0);
-      const commission = Math.floor(subAmt * 0.1);
-      const sellerShare = subAmt - commission;
-      lines.push({
-        accountCode: `seller_payable:${row.seller_id}`,
-        direction: 'DEBIT',
-        amountMinor: sellerShare,
-      });
-      lines.push({
-        accountCode: 'platform_commission_revenue',
-        direction: 'DEBIT',
-        amountMinor: commission,
-      });
+      const commission = Number(row.commission_minor || 0);
+      const sellerShare = Number(row.seller_net_minor || 0);
+      if (sellerShare > 0) {
+        lines.push({ accountCode: `seller_payable:${row.seller_id}`, direction: 'DEBIT', amountMinor: sellerShare });
+      }
+      if (commission > 0) {
+        lines.push({ accountCode: 'platform_commission_revenue', direction: 'DEBIT', amountMinor: commission });
+      }
       totalDebits += sellerShare + commission;
     }
 

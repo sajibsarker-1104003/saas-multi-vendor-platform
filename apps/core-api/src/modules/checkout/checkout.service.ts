@@ -1,11 +1,10 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { v7 as uuidv7 } from 'uuid';
 import { TenantDatabase } from '@platform/database';
-import { DomainEventType } from '@platform/contracts';
+import { DomainEventType, PaymentIntentResult } from '@platform/contracts';
 import { TenantContext } from '../../common/tenant.middleware';
 import { InventoryService } from '../inventory/inventory.service';
 import { PaymentGatewayRegistry } from '../payment/payment.service';
-import { LedgerService } from '../ledger/ledger.service';
 
 export interface CheckoutItemInput {
   sellerId: string;
@@ -14,14 +13,38 @@ export interface CheckoutItemInput {
   unitPriceMinor: number;
 }
 
+/** Commission for one sub-order, from the seller's rate at checkout time (basis points). */
+export function splitCommission(subtotalMinor: number, commissionBps: number) {
+  const commissionMinor = Math.floor((subtotalMinor * commissionBps) / 10000);
+  return { commissionMinor, sellerNetMinor: subtotalMinor - commissionMinor };
+}
+
 @Injectable()
 export class CheckoutService {
+  private readonly logger = new Logger(CheckoutService.name);
+
   constructor(
     private readonly tenantDb: TenantDatabase,
     private readonly inventory: InventoryService,
     private readonly paymentRegistry: PaymentGatewayRegistry,
-    private readonly ledger: LedgerService,
   ) {}
+
+  private validateItems(items: CheckoutItemInput[]) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new BadRequestException('items must be a non-empty array');
+    }
+    for (const item of items) {
+      if (!item?.sellerId || !item?.sku) {
+        throw new BadRequestException('each item needs sellerId and sku');
+      }
+      if (!Number.isInteger(item.qty) || item.qty <= 0) {
+        throw new BadRequestException(`qty must be a positive integer (sku ${item.sku})`);
+      }
+      if (!Number.isInteger(item.unitPriceMinor) || item.unitPriceMinor < 0) {
+        throw new BadRequestException(`unitPriceMinor must be a non-negative integer (sku ${item.sku})`);
+      }
+    }
+  }
 
   async initiateCheckout(
     tenant: TenantContext,
@@ -32,6 +55,7 @@ export class CheckoutService {
     if (!idempotencyKey) {
       throw new BadRequestException('Idempotency-Key header is required');
     }
+    this.validateItems(items);
 
     const distinctSellers = new Set(items.map((i) => i.sellerId));
     if (distinctSellers.size > tenant.maxSellersPerCart) {
@@ -41,81 +65,120 @@ export class CheckoutService {
     }
 
     const reservedItems: CheckoutItemInput[] = [];
+    const releaseReserved = () =>
+      this.inventory.restock(
+        tenant.id,
+        reservedItems.map((i) => ({ sellerId: i.sellerId, sku: i.sku, qty: i.qty })),
+      );
+
     try {
       for (const item of items) {
         await this.inventory.reserveAtomic(tenant.id, item.sellerId, item.sku, item.qty);
         reservedItems.push(item);
       }
     } catch (err) {
-      for (const reserved of reservedItems) {
-        await this.inventory.releaseAtomic(
-          tenant.id,
-          reserved.sellerId,
-          reserved.sku,
-          reserved.qty,
-        );
-      }
+      await releaseReserved();
       throw err;
     }
 
     const orderGroupId = uuidv7();
     const totalAmountMinor = items.reduce((sum, i) => sum + i.unitPriceMinor * i.qty, 0);
 
-    await this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
-      await client.query(
-        `INSERT INTO order_groups (id, tenant_id, idempotency_key, customer_email, total_amount_minor, currency, status, payment_provider)
-         VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7)`,
-        [
-          orderGroupId,
-          tenant.id,
-          idempotencyKey,
-          customerEmail,
-          totalAmountMinor,
-          tenant.currency,
-          tenant.paymentProvider,
-        ],
-      );
-
-      const sellerTotals = new Map<string, number>();
-      for (const item of items) {
-        const current = sellerTotals.get(item.sellerId) || 0;
-        sellerTotals.set(item.sellerId, current + item.unitPriceMinor * item.qty);
-      }
-
-      for (const [sellerId, subtotalMinor] of sellerTotals.entries()) {
-        await client.query(
-          `INSERT INTO sub_orders (id, tenant_id, order_group_id, seller_id, subtotal_minor, currency, status)
-           VALUES ($1, $2, $3, $4, $5, $6, 'PENDING')`,
-          [uuidv7(), tenant.id, orderGroupId, sellerId, subtotalMinor, tenant.currency],
+    try {
+      await this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
+        // Each seller's current rate is copied onto its sub-order: later rate changes
+        // never alter what this order owes.
+        const sellerRes = await client.query(
+          `SELECT id, commission_bps FROM sellers WHERE tenant_id = $1 AND id = ANY($2::uuid[])`,
+          [tenant.id, [...distinctSellers]],
         );
-      }
+        const commissionBpsBySeller = new Map<string, number>(
+          sellerRes.rows.map((r) => [String(r.id), Number(r.commission_bps)]),
+        );
+        const unknown = [...distinctSellers].filter((id) => !commissionBpsBySeller.has(id));
+        if (unknown.length > 0) {
+          throw new BadRequestException(`Unknown seller(s) for this store: ${unknown.join(', ')}`);
+        }
 
-      await client.query(
-        `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          uuidv7(),
-          tenant.id,
-          DomainEventType.ORDER_GROUP_CREATED,
-          orderGroupId,
-          JSON.stringify({ orderGroupId, totalAmountMinor, currency: tenant.currency }),
-        ],
-      );
-    });
+        await client.query(
+          `INSERT INTO order_groups (id, tenant_id, idempotency_key, customer_email, total_amount_minor, currency, status, payment_provider)
+           VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7)`,
+          [
+            orderGroupId,
+            tenant.id,
+            idempotencyKey,
+            customerEmail,
+            totalAmountMinor,
+            tenant.currency,
+            tenant.paymentProvider,
+          ],
+        );
 
-    const adapter = this.paymentRegistry.getAdapter(tenant.paymentProvider);
-    const intent = await adapter.createIntent({
-      tenantId: tenant.id,
-      orderGroupId,
-      idempotencyKey,
-      amountMinor: totalAmountMinor,
-      currency: tenant.currency,
-      customerEmail,
-      customerName: customerEmail.split('@')[0],
-      successUrl: `http://${tenant.slug}.localhost:3000/checkout/success`,
-      failUrl: `http://${tenant.slug}.localhost:3000/checkout/fail`,
-      cancelUrl: `http://${tenant.slug}.localhost:3000/checkout/cancel`,
-    });
+        const sellerTotals = new Map<string, number>();
+        for (const item of items) {
+          const current = sellerTotals.get(item.sellerId) || 0;
+          sellerTotals.set(item.sellerId, current + item.unitPriceMinor * item.qty);
+        }
+
+        const subOrderIdBySeller = new Map<string, string>();
+        for (const [sellerId, subtotalMinor] of sellerTotals.entries()) {
+          const subOrderId = uuidv7();
+          subOrderIdBySeller.set(sellerId, subOrderId);
+          const commissionBps = commissionBpsBySeller.get(sellerId)!;
+          const { commissionMinor, sellerNetMinor } = splitCommission(subtotalMinor, commissionBps);
+          await client.query(
+            `INSERT INTO sub_orders (id, tenant_id, order_group_id, seller_id, subtotal_minor, commission_bps, commission_minor, seller_net_minor, currency, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING')`,
+            [subOrderId, tenant.id, orderGroupId, sellerId, subtotalMinor, commissionBps, commissionMinor, sellerNetMinor, tenant.currency],
+          );
+        }
+
+        for (const item of items) {
+          await client.query(
+            `INSERT INTO order_items (id, tenant_id, order_group_id, sub_order_id, seller_id, sku, qty, unit_price_minor, stock_status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'RESERVED')`,
+            [uuidv7(), tenant.id, orderGroupId, subOrderIdBySeller.get(item.sellerId), item.sellerId, item.sku, item.qty, item.unitPriceMinor],
+          );
+        }
+
+        await client.query(
+          `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [
+            uuidv7(),
+            tenant.id,
+            DomainEventType.ORDER_GROUP_CREATED,
+            orderGroupId,
+            JSON.stringify({ orderGroupId, totalAmountMinor, currency: tenant.currency }),
+          ],
+        );
+      });
+    } catch (err) {
+      // Nothing was saved (the transaction rolled back), so give the Redis stock back.
+      await releaseReserved();
+      throw err;
+    }
+
+    let intent: PaymentIntentResult;
+    try {
+      const adapter = this.paymentRegistry.getAdapter(tenant.paymentProvider);
+      intent = await adapter.createIntent({
+        tenantId: tenant.id,
+        orderGroupId,
+        idempotencyKey,
+        amountMinor: totalAmountMinor,
+        currency: tenant.currency,
+        customerEmail,
+        customerName: customerEmail.split('@')[0],
+        successUrl: `http://${tenant.slug}.localhost:3000/checkout/success`,
+        failUrl: `http://${tenant.slug}.localhost:3000/checkout/fail`,
+        cancelUrl: `http://${tenant.slug}.localhost:3000/checkout/cancel`,
+      });
+    } catch (err) {
+      this.logger.error(`createIntent failed for order ${orderGroupId}: ${(err as Error).message}`);
+      await this.failOrderBeforePayment(tenant.id, orderGroupId);
+      throw new BadGatewayException('Payment provider unavailable; the order was cancelled, please retry');
+    }
 
     await this.tenantDb.withTenantTransaction(tenant.id, (client) =>
       client.query(
@@ -133,86 +196,23 @@ export class CheckoutService {
     };
   }
 
-  async confirmOrderPayment(tenant: TenantContext, orderGroupId: string, commissionBps = 1000) {
-    return this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
-      const orderRes = await client.query(
-        `SELECT id, total_amount_minor, currency, status FROM order_groups WHERE id = $1 FOR UPDATE`,
-        [orderGroupId],
+  /** The payment session could not be created: mark the order FAILED and give its stock back. */
+  private async failOrderBeforePayment(tenantId: string, orderGroupId: string) {
+    const released = await this.tenantDb.withTenantTransaction(tenantId, async (client) => {
+      const upd = await client.query(
+        `UPDATE order_groups SET status = 'FAILED', updated_at = NOW(), version = version + 1
+         WHERE id = $1 AND tenant_id = $2 AND status = 'PENDING'`,
+        [orderGroupId, tenantId],
       );
-      if (orderRes.rowCount === 0) throw new BadRequestException('OrderGroup not found');
-      const order = orderRes.rows[0];
-      if (order.status === 'CONFIRMED') return { status: 'ALREADY_CONFIRMED' };
-
-      await client.query(
-        `UPDATE order_groups SET status = 'CONFIRMED', updated_at = NOW(), version = version + 1 WHERE id = $1`,
-        [orderGroupId],
-      );
-
-      const subRes = await client.query(
-        `SELECT id, seller_id, subtotal_minor FROM sub_orders WHERE order_group_id = $1`,
-        [orderGroupId],
-      );
-
-      const ledgerLines: Array<{
-        accountCode: string;
-        direction: 'DEBIT' | 'CREDIT';
-        amountMinor: number;
-      }> = [
-        {
-          accountCode: 'customer_funds_clearing',
-          direction: 'DEBIT',
-          amountMinor: Number(order.total_amount_minor),
-        },
-      ];
-
-      for (const sub of subRes.rows) {
-        const subtotal = Number(sub.subtotal_minor);
-        const commission = Math.floor((subtotal * commissionBps) / 10000);
-        const sellerNet = subtotal - commission;
-
-        await client.query(
-          `UPDATE sub_orders SET status = 'CONFIRMED', commission_minor = $1, seller_net_minor = $2 WHERE id = $3`,
-          [commission, sellerNet, sub.id],
-        );
-
-        if (commission > 0) {
-          ledgerLines.push({
-            accountCode: 'platform_commission_revenue',
-            direction: 'CREDIT',
-            amountMinor: commission,
-          });
-        }
-        if (sellerNet > 0) {
-          ledgerLines.push({
-            accountCode: `seller_payable:${sub.seller_id}`,
-            direction: 'CREDIT',
-            amountMinor: sellerNet,
-          });
-        }
-      }
-
-      const journalId = await this.ledger.postJournalEntry(client, {
-        tenantId: tenant.id,
-        referenceType: 'ORDER_CONFIRMED',
-        referenceId: orderGroupId,
-        description: `OrderGroup ${orderGroupId} confirmed`,
-        currency: order.currency,
-        lines: ledgerLines,
-      });
-
+      if (upd.rowCount === 0) return [];
       await client.query(
         `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload)
          VALUES ($1, $2, $3, $4, $5)`,
-        [
-          uuidv7(),
-          tenant.id,
-          DomainEventType.ORDER_CONFIRMED,
-          orderGroupId,
-          JSON.stringify({ orderGroupId, journalId }),
-        ],
+        [uuidv7(), tenantId, 'ORDER_CANCELLED', orderGroupId,
+          JSON.stringify({ orderGroupId, reason: 'PAYMENT_INIT_FAILED' })],
       );
-
-      return { status: 'CONFIRMED', orderGroupId, journalId };
+      return this.inventory.settleReservedItems(client, tenantId, orderGroupId, 'RELEASED');
     });
+    await this.inventory.restock(tenantId, released);
   }
 }

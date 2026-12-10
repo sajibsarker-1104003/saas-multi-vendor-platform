@@ -35,3 +35,29 @@ Used by the web console and `scripts/smoke-e2e.sh`. Returns 404 when `NODE_ENV=p
 
 ## Database
 Migration `003_payment_webhook_events.sql`. Demo sellers live in `packages/database/seeds/dev_seed.sql`.
+
+## Commission and stock (migration 004)
+
+**Commission.** At checkout each sub-order copies its seller's `sellers.commission_bps` into
+`sub_orders.commission_bps` and stores `commission_minor` / `seller_net_minor`. Confirmation posts
+exactly those amounts to the ledger and a refund reverses exactly those amounts, so changing a
+seller's rate later never changes what an existing order owes. Pre-004 rows were backfilled at 10%,
+the rate they were booked with.
+
+**Stock.** Checkout reserves stock in Redis and writes one `order_items` row per line
+(`stock_status = RESERVED`). Then:
+
+| What happens                          | order status | order_items  | Redis stock        |
+|---------------------------------------|--------------|--------------|--------------------|
+| verified payment succeeded            | CONFIRMED    | COMMITTED    | stays sold         |
+| payment failed / cancelled            | FAILED / CANCELLED | RELEASED | given back       |
+| gateway error while creating payment  | FAILED (API answers 502) | RELEASED | given back |
+| full refund                           | CANCELLED    | unchanged    | not restocked (goods may have shipped) |
+
+Only `RESERVED` rows change, so repeated events never release stock twice. Redis is updated after
+the DB commit: a crash in between under-counts stock (safe) instead of overselling.
+
+Not handled yet: orders abandoned in `PENDING` keep their reservation until a sweeper or the
+Temporal checkout workflow (Step 4) expires them.
+
+`POST /api/v1/checkout/:id/confirm` was removed: it confirmed orders without any payment.

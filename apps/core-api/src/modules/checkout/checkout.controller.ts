@@ -1,4 +1,4 @@
-import { Body, Controller, Headers, Param, Post, Req } from '@nestjs/common';
+import { Body, Controller, Headers, Post, Req } from '@nestjs/common';
 import { Request } from 'express';
 import { CheckoutItemInput, CheckoutService } from './checkout.service';
 
@@ -20,11 +20,6 @@ export class CheckoutController {
     );
   }
 
-  @Post(':orderGroupId/confirm')
-  async confirmCheckout(
-    @Req() req: Request,
-    @Param('orderGroupId') orderGroupId: string,
-  ) {
-    return this.checkoutService.confirmOrderPayment(req.tenant!, orderGroupId);
-  }
+  // POST /:orderGroupId/confirm was removed: it confirmed orders without any payment.
+  // Orders are confirmed only by a verified provider webhook (or, in dev, /api/v1/dev/payments/simulate).
 }

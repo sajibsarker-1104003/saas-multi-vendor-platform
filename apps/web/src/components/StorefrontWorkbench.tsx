@@ -139,11 +139,18 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
     setMessage("");
 
     try {
-      const res = await fetch(`${apiBaseUrl}/api/v1/checkout/${encodeURIComponent(orderId)}/confirm`, {
+      // Dev only: simulates a successful payment (real orders are confirmed by provider webhooks).
+      const res = await fetch(`${apiBaseUrl}/api/v1/dev/payments/simulate`, {
         method: "POST",
         headers: {
+          "Content-Type": "application/json",
           "x-tenant-id": tenant.tenantId,
         },
+        body: JSON.stringify({
+          provider: tenant.gatewayHint === "Stripe" ? "stripe" : "sslcommerz",
+          orderGroupId: orderId,
+          eventType: "PAYMENT_SUCCEEDED",
+        }),
       });
 
       const data = await res.json();
