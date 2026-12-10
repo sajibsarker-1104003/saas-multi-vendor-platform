@@ -19,20 +19,18 @@ export class HotpathClientService {
   private readonly logger = new Logger(HotpathClientService.name);
   private readonly baseUrl = process.env.HOTPATH_URL ?? "http://localhost:8088";
   private readonly timeoutMs = Number(process.env.HOTPATH_TIMEOUT_MS ?? 250);
-  private readonly fallbackEnabled = (process.env.HOTPATH_FALLBACK_ENABLED ?? "true") !== "false";
 
   async reserveStock(input: HotpathReserveInput): Promise<HotpathReservationResult> {
-    return this.postStock("/reserve", input, "HOTPATH_RESERVE_FALLBACK");
+    return this.postStock("/reserve", input);
   }
 
   async releaseStock(input: HotpathReserveInput): Promise<HotpathReservationResult> {
-    return this.postStock("/release", input, "HOTPATH_RELEASE_FALLBACK");
+    return this.postStock("/release", input);
   }
 
   private async postStock(
     path: "/reserve" | "/release",
     input: HotpathReserveInput,
-    fallbackReason: string,
   ): Promise<HotpathReservationResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -60,14 +58,8 @@ export class HotpathClientService {
       };
     } catch (err) {
       this.logger.warn(`hotpath-go ${path} failed: ${(err as Error)?.message ?? err}`);
-      if (this.fallbackEnabled) {
-        return {
-          reserved: true,
-          fallbackUsed: true,
-          remainingStock: 0,
-          reason: fallbackReason,
-        };
-      }
+      // Fail closed. This used to answer reserved=true when hotpath-go was down, which
+      // let every buyer through with no stock check at all (unlimited oversell).
       return {
         reserved: false,
         fallbackUsed: false,

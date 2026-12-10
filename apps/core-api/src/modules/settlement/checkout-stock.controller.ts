@@ -1,4 +1,5 @@
-import { Body, Controller, Headers, Optional, Post } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Headers, Optional, Post, Req } from "@nestjs/common";
+import { Request } from "express";
 import { HotpathClientService, HotpathReserveInput } from "./hotpath-client.service";
 import { OutboxInboxService } from "./outbox-inbox.service";
 
@@ -9,17 +10,27 @@ export class CheckoutStockController {
     @Optional() private readonly outboxInbox?: OutboxInboxService,
   ) {}
 
+  /**
+   * The tenant comes ONLY from the tenant middleware (host / x-tenant-id resolved against the
+   * DB). It used to be taken from the request body, so a caller could act on any store's stock.
+   */
+  private tenantOf(req: Request): string {
+    const tenantId = req.tenant?.id;
+    if (!tenantId) throw new BadRequestException("Unable to resolve tenant");
+    return tenantId;
+  }
+
   @Post("reserve")
   async reserve(
+    @Req() req: Request,
     @Body() body: HotpathReserveInput,
-    @Headers("x-tenant-id") tenantHeader?: string,
     @Headers("x-idempotency-key") idempotencyHeader?: string,
   ) {
-    const tenantId = body.tenantId ?? tenantHeader ?? "default";
+    const tenantId = this.tenantOf(req);
     const reservationId = body.reservationId ?? idempotencyHeader;
     const result = await this.hotpathClient.reserveStock({
       ...body,
-      tenantId,
+      tenantId, // overrides any tenantId sent in the body
       reservationId,
     });
     if (this.outboxInbox && result?.reserved) {
@@ -36,11 +47,11 @@ export class CheckoutStockController {
 
   @Post("release")
   async release(
+    @Req() req: Request,
     @Body() body: HotpathReserveInput,
-    @Headers("x-tenant-id") tenantHeader?: string,
     @Headers("x-idempotency-key") idempotencyHeader?: string,
   ) {
-    const tenantId = body.tenantId ?? tenantHeader ?? "default";
+    const tenantId = this.tenantOf(req);
     const reservationId = body.reservationId ?? idempotencyHeader;
     const result = await this.hotpathClient.releaseStock({
       ...body,

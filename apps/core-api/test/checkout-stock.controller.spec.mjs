@@ -19,23 +19,28 @@ test("CheckoutStockController delegates reserve/release and emits outbox events"
   const outboxInbox = new OutboxInboxService();
   const controller = new CheckoutStockController(mockHotpathClient, outboxInbox);
 
+  const req = { tenant: { id: "dhakamart" } };
+  // tenantId in the body is ignored: the middleware-resolved tenant wins.
   const reserveRes = await controller.reserve(
-    { offerId: "offer-1", quantity: 3 },
-    "dhakamart",
+    req,
+    { offerId: "offer-1", quantity: 3, tenantId: "someone-else" },
     "idem-chk-1",
   );
   assert.equal(reserveRes.reserved, true);
   assert.equal(reserveRes.remainingStock, 997);
 
   const releaseRes = await controller.release(
+    req,
     { offerId: "offer-1", quantity: 3 },
-    "dhakamart",
     "idem-chk-1",
   );
   assert.equal(releaseRes.reserved, true);
   assert.equal(releaseRes.remainingStock, 1000);
 
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].payload.tenantId, "dhakamart");
+
+  await assert.rejects(() => controller.reserve({}, { offerId: "offer-1", quantity: 1 }, "x"), (e) => e.getStatus?.() === 400);
 
   const events = outboxInbox.listOutbox();
   assert.equal(events.length, 2);

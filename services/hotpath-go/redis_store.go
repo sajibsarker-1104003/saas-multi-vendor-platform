@@ -2,11 +2,48 @@ package main
 
 import (
 	"context"
-	"strconv"
-	"time"
+	"fmt"
 
 	"github.com/redis/go-redis/v9"
 )
+
+// reservationTTLSeconds: how long a reservation id is remembered (idempotent replay + release).
+const reservationTTLSeconds = 24 * 60 * 60
+
+// reserveScript runs inside Redis as ONE atomic step: no other command can run between the
+// stock check and the decrement, so concurrent buyers can never take more than is in stock.
+// KEYS[1]=stock key, KEYS[2]=reservation key; ARGV[1]=qty, ARGV[2]=reservation TTL (seconds).
+// Returns {status, remaining}. status: 1 ok, 2 replay, 0 insufficient, -1 unknown offer.
+var reserveScript = redis.NewScript(`
+local qty = tonumber(ARGV[1])
+if KEYS[2] ~= '' and redis.call('EXISTS', KEYS[2]) == 1 then
+  return {2, tonumber(redis.call('GET', KEYS[1]) or '0')}
+end
+local cur = redis.call('GET', KEYS[1])
+if not cur then
+  return {-1, 0}
+end
+cur = tonumber(cur)
+if cur < qty then
+  return {0, cur}
+end
+local left = redis.call('DECRBY', KEYS[1], qty)
+if KEYS[2] ~= '' then
+  redis.call('SET', KEYS[2], qty, 'EX', tonumber(ARGV[2]))
+end
+return {1, left}
+`)
+
+// releaseScript gives back exactly what one reservation took, once.
+// KEYS[1]=stock key, KEYS[2]=reservation key. Returns {status, remaining}: 1 ok, 0 not found.
+var releaseScript = redis.NewScript(`
+local qty = redis.call('GET', KEYS[2])
+if not qty then
+  return {0, tonumber(redis.call('GET', KEYS[1]) or '0')}
+end
+redis.call('DEL', KEYS[2])
+return {1, redis.call('INCRBY', KEYS[1], tonumber(qty))}
+`)
 
 type RedisStore struct {
 	rdb *redis.Client
@@ -21,81 +58,65 @@ func NewRedisStore(ctx context.Context, addr string) (*RedisStore, error) {
 	return &RedisStore{rdb: rdb}, nil
 }
 
+func stockKey(tenantID, offerID string) string { return "hotpath:stock:" + tenantID + ":" + offerID }
+
+// The reservation key includes the tenant, so one store can't replay or release another's id.
+func reservationKey(tenantID, reservationID string) string {
+	if reservationID == "" {
+		return ""
+	}
+	return "hotpath:res:" + tenantID + ":" + reservationID
+}
+
 func (r *RedisStore) Reserve(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string) {
 	if tenantID == "" || offerID == "" || qty <= 0 {
 		return false, 0, "INVALID_RESERVATION_PAYLOAD"
 	}
-	stockKey := "hotpath:stock:" + tenantID + ":" + offerID
-	_ = r.rdb.SetNX(ctx, stockKey, 1000, 0).Err()
-
-	if reservationID != "" {
-		resKey := "hotpath:res:" + reservationID
-		if prevStr, err := r.rdb.Get(ctx, resKey).Result(); err == nil {
-			_ = prevStr
-			cur, _ := r.rdb.Get(ctx, stockKey).Int()
-			return true, cur, "IDEMPOTENT_REPLAY"
-		}
-		claimed, err := r.rdb.SetNX(ctx, resKey, strconv.Itoa(qty), 24*time.Hour).Result()
-		if err != nil {
-			return false, 0, "REDIS_ERROR"
-		}
-		if !claimed {
-			cur, _ := r.rdb.Get(ctx, stockKey).Int()
-			return true, cur, "IDEMPOTENT_REPLAY"
-		}
-		next, err := r.rdb.DecrBy(ctx, stockKey, int64(qty)).Result()
-		if err != nil {
-			_ = r.rdb.Del(ctx, resKey).Err()
-			return false, 0, "REDIS_DECR_ERROR"
-		}
-		if next < 0 {
-			restored, _ := r.rdb.IncrBy(ctx, stockKey, int64(qty)).Result()
-			_ = r.rdb.Del(ctx, resKey).Err()
-			return false, int(restored), "INSUFFICIENT_STOCK"
-		}
-		return true, int(next), ""
+	res, err := reserveScript.Run(ctx, r.rdb,
+		[]string{stockKey(tenantID, offerID), reservationKey(tenantID, reservationID)},
+		qty, reservationTTLSeconds,
+	).Int64Slice()
+	if err != nil || len(res) != 2 {
+		return false, 0, "REDIS_ERROR"
 	}
-
-	next, err := r.rdb.DecrBy(ctx, stockKey, int64(qty)).Result()
-	if err != nil {
-		return false, 0, "REDIS_DECR_ERROR"
+	remaining := int(res[1])
+	switch res[0] {
+	case 1:
+		return true, remaining, ""
+	case 2:
+		return true, remaining, "IDEMPOTENT_REPLAY"
+	case -1:
+		// Stock is never invented: an offer must be stocked (SET hotpath:stock:...) first.
+		return false, 0, "UNKNOWN_OFFER"
+	default:
+		return false, remaining, "INSUFFICIENT_STOCK"
 	}
-	if next < 0 {
-		restored, _ := r.rdb.IncrBy(ctx, stockKey, int64(qty)).Result()
-		return false, int(restored), "INSUFFICIENT_STOCK"
-	}
-	return true, int(next), ""
 }
 
 func (r *RedisStore) Release(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string) {
 	if tenantID == "" || offerID == "" {
 		return false, 0, "INVALID_RELEASE_PAYLOAD"
 	}
-	stockKey := "hotpath:stock:" + tenantID + ":" + offerID
-	_ = r.rdb.SetNX(ctx, stockKey, 1000, 0).Err()
+	// Without a reservation id, "release" would let anyone add arbitrary stock.
+	if reservationID == "" {
+		return false, 0, "RESERVATION_ID_REQUIRED"
+	}
+	res, err := releaseScript.Run(ctx, r.rdb,
+		[]string{stockKey(tenantID, offerID), reservationKey(tenantID, reservationID)},
+	).Int64Slice()
+	if err != nil || len(res) != 2 {
+		return false, 0, "REDIS_ERROR"
+	}
+	if res[0] != 1 {
+		return false, int(res[1]), "RESERVATION_NOT_FOUND"
+	}
+	return true, int(res[1]), ""
+}
 
-	releaseQty := qty
-	if reservationID != "" {
-		resKey := "hotpath:res:" + reservationID
-		valStr, err := r.rdb.GetDel(ctx, resKey).Result()
-		if err != nil {
-			cur, _ := r.rdb.Get(ctx, stockKey).Int()
-			return false, cur, "RESERVATION_NOT_FOUND"
-		}
-		parsed, err := strconv.Atoi(valStr)
-		if err != nil || parsed <= 0 {
-			cur, _ := r.rdb.Get(ctx, stockKey).Int()
-			return false, cur, "INVALID_RELEASE_QTY"
-		}
-		releaseQty = parsed
+// SetStock is used by tests and seeding tools.
+func (r *RedisStore) SetStock(ctx context.Context, tenantID, offerID string, qty int) error {
+	if qty < 0 {
+		return fmt.Errorf("negative stock")
 	}
-	if releaseQty <= 0 {
-		cur, _ := r.rdb.Get(ctx, stockKey).Int()
-		return false, cur, "INVALID_RELEASE_QTY"
-	}
-	next, err := r.rdb.IncrBy(ctx, stockKey, int64(releaseQty)).Result()
-	if err != nil {
-		return false, 0, "REDIS_INCR_ERROR"
-	}
-	return true, int(next), ""
+	return r.rdb.Set(ctx, stockKey(tenantID, offerID), qty, 0).Err()
 }

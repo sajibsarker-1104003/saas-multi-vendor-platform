@@ -267,7 +267,9 @@ func main() {
 			backendMode = "redis"
 		}
 	}
-	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
+	// Redis is the hot path. Postgres is only used when no Redis is configured: if both were
+	// set, Postgres used to silently win and Redis (with the atomic Lua scripts) was ignored.
+	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" && backendMode != "redis" {
 		pgStore, err := NewPostgresStore(context.Background(), dbURL)
 		if err != nil {
 			log.Printf("postgres unavailable, falling back to memory store: %v", err)

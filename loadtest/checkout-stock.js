@@ -2,8 +2,10 @@ import http from 'k6/http';
 import { check, sleep } from 'k6';
 
 const BASE_URL = __ENV.CORE_API_URL || 'http://localhost:4000';
-const TENANT_ID = __ENV.TENANT_ID || '11111111-1111-4111-8111-111111111111';
-const OFFER_ID = __ENV.OFFER_ID || '22222222-2222-4222-8222-222222222222';
+// The tenant must exist (the API resolves it) and the offer must be stocked first:
+//   docker exec mv_redis redis-cli SET hotpath:stock:<TENANT_ID>:<OFFER_ID> 100000
+const TENANT_ID = __ENV.TENANT_ID || '018f45a0-9c12-7000-85f2-984e1b8c01aa';
+const OFFER_ID = __ENV.OFFER_ID || 'loadtest-offer';
 
 export const options = {
   vus: Number(__ENV.VUS || 10),
