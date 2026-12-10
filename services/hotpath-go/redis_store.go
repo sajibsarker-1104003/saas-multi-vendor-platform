@@ -62,6 +62,22 @@ end
 return {1, redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))}
 `)
 
+// adjustScript: a seller's stock correction, once per idempotency key, never below zero.
+// KEYS[1]=stock key, KEYS[2]=idempotency key; ARGV[1]=signed delta, ARGV[2]=key TTL (seconds).
+// Returns {status, remaining}: 1 ok, 2 replay, 0 would go negative.
+var adjustScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return {2, tonumber(redis.call('GET', KEYS[1]) or '0')}
+end
+local delta = tonumber(ARGV[1])
+local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+if cur + delta < 0 then
+  return {0, cur}
+end
+redis.call('SET', KEYS[2], ARGV[1], 'EX', tonumber(ARGV[2]))
+return {1, redis.call('INCRBY', KEYS[1], delta)}
+`)
+
 type RedisStore struct {
 	rdb *redis.Client
 }
@@ -169,4 +185,38 @@ func (r *RedisStore) Restock(ctx context.Context, idempotencyKey, tenantID, offe
 		return true, int(res[1]), "IDEMPOTENT_REPLAY"
 	}
 	return true, int(res[1]), ""
+}
+
+func (r *RedisStore) Adjust(ctx context.Context, idempotencyKey, tenantID, offerID string, delta int) (bool, int, string) {
+	if tenantID == "" || offerID == "" || idempotencyKey == "" || delta == 0 {
+		return false, 0, "INVALID_ADJUST_PAYLOAD"
+	}
+	res, err := adjustScript.Run(ctx, r.rdb,
+		[]string{stockKey(tenantID, offerID), "hotpath:adjust:" + tenantID + ":" + idempotencyKey},
+		delta, 30*24*60*60,
+	).Int64Slice()
+	if err != nil || len(res) != 2 {
+		return false, 0, "REDIS_ERROR"
+	}
+	switch res[0] {
+	case 2:
+		return true, int(res[1]), "IDEMPOTENT_REPLAY"
+	case 0:
+		return false, int(res[1]), "INSUFFICIENT_STOCK"
+	}
+	return true, int(res[1]), ""
+}
+
+func (r *RedisStore) Stock(ctx context.Context, tenantID, offerID string) (bool, int, string) {
+	if tenantID == "" || offerID == "" {
+		return false, 0, "INVALID_STOCK_PAYLOAD"
+	}
+	v, err := r.rdb.Get(ctx, stockKey(tenantID, offerID)).Int()
+	if err == redis.Nil {
+		return false, 0, "UNKNOWN_OFFER"
+	}
+	if err != nil {
+		return false, 0, "REDIS_ERROR"
+	}
+	return true, v, ""
 }

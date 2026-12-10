@@ -118,3 +118,27 @@ func TestRedisRestockIsIdempotent(t *testing.T) {
 		t.Fatalf("replayed restock must not add again: ok=%v left=%d reason=%s", ok, left, reason)
 	}
 }
+
+func TestRedisAdjustOncePerKeyNeverNegative(t *testing.T) {
+	store := testRedis(t)
+	ctx := context.Background()
+	tenant, offer := fmt.Sprintf("t-adj-%d", os.Getpid()), "s1:SKU-ADJ"
+	if ok, _, reason := store.Stock(ctx, tenant, offer); ok || reason != "UNKNOWN_OFFER" {
+		t.Fatalf("never stocked must be UNKNOWN_OFFER, got %v %s", ok, reason)
+	}
+	if ok, rem, _ := store.Adjust(ctx, "a1", tenant, offer, 5); !ok || rem != 5 {
+		t.Fatalf("first add: ok=%v rem=%d", ok, rem)
+	}
+	if ok, rem, reason := store.Adjust(ctx, "a1", tenant, offer, 5); !ok || rem != 5 || reason != "IDEMPOTENT_REPLAY" {
+		t.Fatalf("replay must not add again: ok=%v rem=%d reason=%s", ok, rem, reason)
+	}
+	if ok, rem, reason := store.Adjust(ctx, "a2", tenant, offer, -6); ok || rem != 5 || reason != "INSUFFICIENT_STOCK" {
+		t.Fatalf("must not go negative: ok=%v rem=%d reason=%s", ok, rem, reason)
+	}
+	if ok, rem, _ := store.Adjust(ctx, "a2", tenant, offer, -2); !ok || rem != 3 {
+		t.Fatalf("a refused key can be used again: ok=%v rem=%d", ok, rem)
+	}
+	if ok, rem, _ := store.Stock(ctx, tenant, offer); !ok || rem != 3 {
+		t.Fatalf("stock read: %v %d", ok, rem)
+	}
+}

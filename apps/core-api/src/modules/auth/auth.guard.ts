@@ -75,6 +75,11 @@ export class AuthGuard implements CanActivate {
       if (!ok) {
         throw new ForbiddenException(`Requires one of roles: ${requiredRoles.join(', ')}`);
       }
+      // A store role only counts in its own store: a TENANT_ADMIN token without a tid claim
+      // used to work in every store.
+      if (!user.roles.includes('SUPER_ADMIN') && (!user.tenantId || user.tenantId !== req.tenant?.id)) {
+        throw new ForbiddenException('This token is not for this store');
+      }
     }
 
     const requireTenant = this.reflector.getAllAndOverride<boolean>(REQUIRE_TENANT_KEY, [

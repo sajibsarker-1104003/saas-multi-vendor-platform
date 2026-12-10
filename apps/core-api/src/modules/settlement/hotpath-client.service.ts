@@ -48,6 +48,17 @@ export class HotpathClientService {
     return this.postStock("/stock", { ...input, quantity: 0 });
   }
 
+  /** hotpath-go /health: "ok" with its backend, or "down". Never throws. */
+  async health(): Promise<{ status: "ok" | "down"; backend?: string; error?: string }> {
+    try {
+      const res = await fetch(`${this.baseUrl}/health`, { signal: AbortSignal.timeout(this.timeoutMs) });
+      const body = (await res.json().catch(() => ({}))) as { status?: string; backend?: string };
+      return res.ok && body.status === "ok" ? { status: "ok", backend: body.backend } : { status: "down", error: `HTTP ${res.status}` };
+    } catch (err) {
+      return { status: "down", error: (err as Error)?.message ?? String(err) };
+    }
+  }
+
   private async postStock(
     path: "/reserve" | "/release" | "/commit" | "/restock" | "/adjust" | "/stock",
     input: HotpathReserveInput,

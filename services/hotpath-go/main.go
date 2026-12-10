@@ -42,6 +42,11 @@ type StockBackend interface {
 	Commit(ctx context.Context, reservationID, tenantID, offerID string) (bool, int, string)
 	// Restock adds returned goods back, once per idempotency key (e.g. a refund id).
 	Restock(ctx context.Context, idempotencyKey, tenantID, offerID string, qty int) (bool, int, string)
+	// Adjust is a seller's stock correction: +delta adds, -delta removes (never below 0), once per key.
+	// Adding to an offer that has no stock key yet creates it.
+	Adjust(ctx context.Context, idempotencyKey, tenantID, offerID string, delta int) (bool, int, string)
+	// Stock reads what is currently on sale. ok=false with UNKNOWN_OFFER when never stocked.
+	Stock(ctx context.Context, tenantID, offerID string) (bool, int, string)
 }
 
 type MemoryStore struct {
@@ -143,6 +148,37 @@ func (s *MemoryStore) Restock(_ context.Context, idempotencyKey, tenantID, offer
 	s.restocks[tenantID+":"+idempotencyKey] = true
 	s.stock[key] += qty
 	return true, s.stock[key], ""
+}
+
+func (s *MemoryStore) Adjust(_ context.Context, idempotencyKey, tenantID, offerID string, delta int) (bool, int, string) {
+	if tenantID == "" || offerID == "" || idempotencyKey == "" || delta == 0 {
+		return false, 0, "INVALID_ADJUST_PAYLOAD"
+	}
+	key := tenantID + ":" + offerID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.restocks == nil {
+		s.restocks = map[string]bool{}
+	}
+	if s.restocks[tenantID+":adjust:"+idempotencyKey] {
+		return true, s.stock[key], "IDEMPOTENT_REPLAY"
+	}
+	if s.stock[key]+delta < 0 {
+		return false, s.stock[key], "INSUFFICIENT_STOCK"
+	}
+	s.restocks[tenantID+":adjust:"+idempotencyKey] = true
+	s.stock[key] += delta
+	return true, s.stock[key], ""
+}
+
+func (s *MemoryStore) Stock(_ context.Context, tenantID, offerID string) (bool, int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.stock[tenantID+":"+offerID]
+	if !ok {
+		return false, 0, "UNKNOWN_OFFER"
+	}
+	return true, cur, ""
 }
 
 type PostgresStore struct {
@@ -310,6 +346,18 @@ func (p *PostgresStore) Restock(_ context.Context, _, _, _ string, _ int) (bool,
 	return false, 0, "NOT_SUPPORTED_BY_POSTGRES_BACKEND"
 }
 
+func (p *PostgresStore) Adjust(_ context.Context, _, _, _ string, _ int) (bool, int, string) {
+	return false, 0, "NOT_SUPPORTED_BY_POSTGRES_BACKEND"
+}
+
+func (p *PostgresStore) Stock(ctx context.Context, tenantID, offerID string) (bool, int, string) {
+	var cur int
+	if err := p.pool.QueryRow(ctx, `SELECT available_qty FROM hotpath_stock_balances WHERE tenant_id = $1 AND offer_id = $2`, tenantID, offerID).Scan(&cur); err != nil {
+		return false, 0, "UNKNOWN_OFFER"
+	}
+	return true, cur, ""
+}
+
 // requireToken: when HOTPATH_TOKEN is set, every stock call must carry it in x-hotpath-token.
 // This service changes real stock, so only core-api may call it.
 func requireToken(next http.HandlerFunc) http.HandlerFunc {
@@ -409,6 +457,14 @@ func main() {
 	// For /restock, reservationId carries the idempotency key (e.g. "refund:<orderId>:<line>").
 	mux.HandleFunc("/restock", handle(func(ctx context.Context, q ReserveRequest) (bool, int, string) {
 		return store.Restock(ctx, q.ReservationID, q.TenantID, q.OfferID, q.Quantity)
+	}))
+
+	// For /adjust, reservationId carries the idempotency key and quantity is the signed delta.
+	mux.HandleFunc("/adjust", handle(func(ctx context.Context, q ReserveRequest) (bool, int, string) {
+		return store.Adjust(ctx, q.ReservationID, q.TenantID, q.OfferID, q.Quantity)
+	}))
+	mux.HandleFunc("/stock", handle(func(ctx context.Context, q ReserveRequest) (bool, int, string) {
+		return store.Stock(ctx, q.TenantID, q.OfferID)
 	}))
 
 	addr := ":" + port

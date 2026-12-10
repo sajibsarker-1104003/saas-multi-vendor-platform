@@ -10,7 +10,7 @@ import {
   Req,
 } from '@nestjs/common';
 import { Request } from 'express';
-import { Public } from '../auth/auth.guard';
+import { Public, Roles } from '../auth/auth.guard';
 import {
   RefundOrderInput,
   SellerPayoutInput,
@@ -53,6 +53,7 @@ export class SettlementController {
     return this.settlementService.simulatePayment(req.tenant!, { ...body, provider });
   }
 
+  @Roles('TENANT_ADMIN') // money leaves the store: admin of THIS store only
   @Post('orders/:orderGroupId/refund')
   async refundOrder(
     @Req() req: Request,
@@ -65,6 +66,7 @@ export class SettlementController {
     });
   }
 
+  @Roles('TENANT_ADMIN')
   @Post('payouts/seller')
   async settleSellerPayout(@Req() req: Request, @Body() body: SellerPayoutInput) {
     return this.settlementService.settleSellerPayout(req.tenant!, body);

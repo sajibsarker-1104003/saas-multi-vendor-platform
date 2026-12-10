@@ -1,7 +1,10 @@
 import { Body, Controller, Headers, Post, Req } from '@nestjs/common';
 import { Request } from 'express';
 import { CheckoutItemInput, CheckoutService } from './checkout.service';
+import { OptionalAuth } from '../auth/auth.guard';
 
+// Guests may check out (prices come from the catalog, never from the request).
+@OptionalAuth()
 @Controller('api/v1/checkout')
 export class CheckoutController {
   constructor(private readonly checkoutService: CheckoutService) {}

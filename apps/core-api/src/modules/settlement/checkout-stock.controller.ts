@@ -2,7 +2,11 @@ import { BadRequestException, Body, Controller, Headers, Optional, Post, Req } f
 import { Request } from "express";
 import { HotpathClientService, HotpathReserveInput } from "./hotpath-client.service";
 import { OutboxInboxService } from "./outbox-inbox.service";
+import { Roles } from "../auth/auth.guard";
 
+// Raw stock reserve/release (older API). Checkout uses the inventory service directly, so this
+// is an operator tool: anyone else could take or free any store's stock with it.
+@Roles("SUPER_ADMIN")
 @Controller("checkout")
 export class CheckoutStockController {
   constructor(
