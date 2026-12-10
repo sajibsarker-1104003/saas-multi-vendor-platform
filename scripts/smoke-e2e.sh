@@ -23,11 +23,11 @@ ORDER_GROUP_ID=$(echo "$CHK_BODY" | node -e 'const d=JSON.parse(require("fs").re
 test -n "$ORDER_GROUP_ID"
 echo "OrderGroupId: ${ORDER_GROUP_ID}"
 
-echo "=== 2. Confirming Order via Webhook ==="
-WH_RES=$(curl -sS -w "\n%{http_code}" -X POST "${API_URL}/api/v1/webhooks/sslcommerz" \
+echo "=== 2. Confirming Order via dev payment simulator ==="
+WH_RES=$(curl -sS -w "\n%{http_code}" -X POST "${API_URL}/api/v1/dev/payments/simulate" \
   -H "Content-Type: application/json" \
   -H "x-tenant-id: ${TENANT_ID}" \
-  -d "{\"orderGroupId\":\"${ORDER_GROUP_ID}\",\"eventType\":\"IPN_VALID\",\"eventId\":\"evt_smoke_$(date +%s)\"}")
+  -d "{\"provider\":\"sslcommerz\",\"orderGroupId\":\"${ORDER_GROUP_ID}\",\"eventType\":\"IPN_VALID\",\"eventId\":\"evt_smoke_$(date +%s)\"}")
 
 WH_CODE=$(echo "$WH_RES" | tail -n1)
 WH_BODY=$(echo "$WH_RES" | sed '$d')

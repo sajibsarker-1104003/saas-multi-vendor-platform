@@ -26,15 +26,30 @@ export interface PaymentIntentResult {
   rawResponse?: unknown;
 }
 
+export type WebhookOutcomeStatus = 'SUCCEEDED' | 'FAILED' | 'CANCELLED' | 'REFUNDED' | 'IGNORED';
+
+/**
+ * Normalized, provider-neutral result of a webhook/IPN that has ALREADY been
+ * authenticated by the adapter. Nothing provider-specific leaves the adapter.
+ */
 export interface WebhookVerificationResult {
   isValid: boolean;
+  /** Why verification failed (isValid=false) or why the event is ignored. */
+  reason?: string;
+  /** Provider event id (Stripe evt_..., SSLCommerz val_id). Used for dedupe. */
   eventId: string;
-  orderGroupId: string;
-  providerIntentId: string;
-  status: 'SUCCEEDED' | 'FAILED' | 'CANCELLED';
+  /** Raw provider event type, for logs/audit only. */
+  eventType: string;
+  /** Read from verified provider metadata — never from an unverified body. */
+  tenantId?: string;
+  orderGroupId?: string;
+  /** Stripe PaymentIntent id, or SSLCommerz bank_tran_id (needed for refunds). */
+  providerIntentId?: string;
+  status: WebhookOutcomeStatus;
   amountMinor: number;
-  currency: CurrencyCode;
-  rawPayload: unknown;
+  /** Amount refunded so far (REFUNDED events only). */
+  refundedAmountMinor?: number;
+  currency?: CurrencyCode;
 }
 
 export interface RefundInput {
@@ -62,7 +77,7 @@ export interface PayoutInput {
 
 export interface PayoutResult {
   providerTransferId: string;
-  status: 'COMPLETED' | 'QUEUED_MANUAL_SETTLEMENT' | 'FAILED';
+  status: 'COMPLETED' | 'PENDING_MANUAL' | 'FAILED';
 }
 
 export interface PaymentProviderAdapter {

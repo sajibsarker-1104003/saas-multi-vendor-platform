@@ -65,7 +65,10 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
       onActionComplete("Enter or select an Order Group ID before simulating webhook.");
       return;
     }
-    await callEndpoint(`/api/v1/webhooks/${provider}`, {
+    // Real gateways call /api/v1/webhooks/:provider with a signature; this console uses the
+    // dev-only simulator instead (disabled when NODE_ENV=production).
+    await callEndpoint(`/api/v1/dev/payments/simulate`, {
+      provider,
       orderGroupId: orderIdToUse,
       eventType: webhookEvent,
       eventId: `evt_${Date.now()}`,

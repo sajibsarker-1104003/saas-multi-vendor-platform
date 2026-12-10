@@ -33,7 +33,6 @@ import { SettlementService } from './modules/settlement/settlement.service';
 import { SettlementController } from './modules/settlement/settlement.controller';
 import { CheckoutSagaService } from './modules/settlement/checkout-saga.service';
 import { OutboxInboxService } from './modules/settlement/outbox-inbox.service';
-import { PaymentRouterService } from './modules/settlement/payment-router.service';
 import { LedgerCommissionService } from './modules/settlement/ledger-commission.service';
 import { PayoutReconciliationService } from './modules/settlement/payout-reconciliation.service';
 
@@ -93,7 +92,6 @@ export const PG_POOL = 'PG_POOL';
     OutboxRelayService,
     CheckoutSagaService,
     OutboxInboxService,
-    PaymentRouterService,
     LedgerCommissionService,
     PayoutReconciliationService,
   ],

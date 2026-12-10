@@ -5,7 +5,8 @@ import { AppModule } from './app.module';
 import { openApiInfo } from '@platform/contracts';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // rawBody: Stripe signs the exact request bytes, so the webhook needs them unparsed.
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   const port = process.env.PORT || 4000;
 
   app.enableCors({

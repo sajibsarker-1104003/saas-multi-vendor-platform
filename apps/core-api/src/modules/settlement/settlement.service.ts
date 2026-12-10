@@ -1,17 +1,36 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { PoolClient } from 'pg';
 import { v7 as uuidv7 } from 'uuid';
 import { TenantDatabase } from '@platform/database';
-import { CurrencyCode, DomainEventType } from '@platform/contracts';
+import {
+  CurrencyCode,
+  DomainEventType,
+  PaymentGatewayName,
+  WebhookVerificationResult,
+} from '@platform/contracts';
 import { TenantContext } from '../../common/tenant.middleware';
 import { InventoryService } from '../inventory/inventory.service';
 import { LedgerPostingLine, LedgerService } from '../ledger/ledger.service';
+import { PaymentGatewayRegistry } from '../payment/payment.service';
 
-export interface WebhookEventInput {
-  provider: 'stripe' | 'sslcommerz';
+/** Dev-only simulator input (the old unsigned webhook body). */
+export interface SimulatePaymentInput {
+  provider: PaymentGatewayName;
   eventType: string;
   orderGroupId: string;
   eventId?: string;
 }
+
+export interface WebhookResponse {
+  received: true;
+  status: string;
+  orderGroupId?: string;
+  eventId?: string;
+  journalId?: string;
+  reason?: string;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface RefundOrderInput {
   orderGroupId: string;
@@ -30,10 +49,13 @@ export interface SellerPayoutInput {
 
 @Injectable()
 export class SettlementService {
+  private readonly logger = new Logger(SettlementService.name);
+
   constructor(
     private readonly tenantDb: TenantDatabase,
     private readonly inventory: InventoryService,
     private readonly ledger: LedgerService,
+    private readonly payments: PaymentGatewayRegistry,
   ) {}
 
   private normalizeCurrency(raw: string | null | undefined, fallback: string): CurrencyCode {
@@ -41,159 +63,330 @@ export class SettlementService {
     return val === 'BDT' ? 'BDT' : 'USD';
   }
 
-  async handlePaymentWebhook(tenant: TenantContext, input: WebhookEventInput) {
+  /**
+   * Real provider webhook (Stripe / SSLCommerz IPN). Order of operations matters:
+   * 1. the adapter authenticates the request (signature / IPN hash + validation API),
+   * 2. only then is tenant_id read, from the verified provider metadata,
+   * 3. dedupe + state change run in ONE tenant-scoped transaction.
+   * Unknown or irrelevant events return 200 so the provider stops retrying.
+   */
+  async processProviderWebhook(
+    provider: PaymentGatewayName,
+    payload: unknown,
+    headers: Record<string, string>,
+  ): Promise<WebhookResponse> {
+    const verified = await this.payments.getAdapter(provider).verifyWebhook(payload, headers);
+
+    if (!verified.isValid) {
+      this.logger.warn(`Rejected ${provider} webhook: ${verified.reason}`);
+      throw new BadRequestException(`Webhook verification failed: ${verified.reason}`);
+    }
+
+    const ignored = (reason: string): WebhookResponse => {
+      this.logger.warn(`Ignored ${provider} webhook ${verified.eventId} (${verified.eventType}): ${reason}`);
+      return { received: true, status: 'IGNORED', eventId: verified.eventId, reason };
+    };
+
+    if (verified.status === 'IGNORED') return ignored(verified.reason || 'NOT_RELEVANT');
+    if (!verified.tenantId || !UUID_RE.test(verified.tenantId)) return ignored('MISSING_TENANT_METADATA');
+    if (!verified.orderGroupId || !UUID_RE.test(verified.orderGroupId)) return ignored('MISSING_ORDER_METADATA');
+
+    const tenantId = verified.tenantId;
+    return this.tenantDb.withTenantTransaction(tenantId, async (client) => {
+      const tenant = await this.loadActiveTenant(client, tenantId);
+      if (!tenant) return ignored('UNKNOWN_OR_INACTIVE_TENANT');
+
+      // Same event delivered twice (provider retry / `stripe events resend`) is applied once.
+      const dedupe = await client.query(
+        `INSERT INTO payment_webhook_events (provider, provider_event_id, tenant_id, event_type, order_group_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (provider, provider_event_id) DO NOTHING
+         RETURNING provider_event_id`,
+        [provider, verified.eventId, tenantId, verified.eventType, verified.orderGroupId],
+      );
+      if (dedupe.rowCount === 0) {
+        return { received: true, status: 'DUPLICATE', eventId: verified.eventId, orderGroupId: verified.orderGroupId };
+      }
+
+      const result = await this.applyPaymentOutcome(client, tenant, provider, verified, true);
+      return { ...result, eventId: verified.eventId };
+    });
+  }
+
+  /**
+   * Dev-only: lets the web console and smoke test move an order without a real
+   * gateway. Disabled in production because it is not signed by any provider.
+   */
+  async simulatePayment(tenant: TenantContext, input: SimulatePaymentInput): Promise<WebhookResponse> {
+    if (process.env.NODE_ENV === 'production') {
+      throw new NotFoundException();
+    }
     if (!input.orderGroupId) {
       throw new BadRequestException('orderGroupId is required');
     }
 
-    const normalizedType = String(input.eventType || '').toUpperCase();
-    const isFailureOrRefund =
-      normalizedType.includes('FAIL') ||
-      normalizedType.includes('CANCEL') ||
-      normalizedType.includes('REFUND');
+    const type = String(input.eventType || '').toUpperCase();
+    const status: WebhookVerificationResult['status'] = type.includes('REFUND')
+      ? 'REFUNDED'
+      : type.includes('CANCEL')
+        ? 'CANCELLED'
+        : type.includes('FAIL')
+          ? 'FAILED'
+          : 'SUCCEEDED';
 
     return this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
-      const orderRes = await client.query(
-        `SELECT id, total_amount_minor, currency, status
-         FROM order_groups
-         WHERE id = $1 AND tenant_id = $2`,
+      const order = await client.query(
+        `SELECT total_amount_minor, currency FROM order_groups WHERE id = $1 AND tenant_id = $2`,
         [input.orderGroupId, tenant.id],
       );
-
-      if (orderRes.rows.length === 0) {
+      if (order.rowCount === 0) {
         throw new NotFoundException(`Order ${input.orderGroupId} not found for tenant`);
       }
-
-      const order = orderRes.rows[0];
-      const currentStatus = String(order.status || 'PENDING');
-
-      if (isFailureOrRefund) {
-        const nextStatus = currentStatus === 'CONFIRMED' ? 'REFUNDED' : 'CANCELLED';
-        await client.query(
-          `UPDATE order_groups SET status = $1 WHERE id = $2 AND tenant_id = $3`,
-          [nextStatus, input.orderGroupId, tenant.id],
-        );
-        await client.query(
-          `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [
-            uuidv7(),
-            tenant.id,
-            'ORDER_CANCELLED',
-            input.orderGroupId,
-            JSON.stringify({
-              orderGroupId: input.orderGroupId,
-              provider: input.provider,
-              eventType: input.eventType,
-              status: nextStatus,
-            }),
-          ],
-        );
-
-        return {
-          orderGroupId: input.orderGroupId,
-          provider: input.provider,
-          eventType: input.eventType,
-          status: nextStatus,
-        };
-      }
-
-      if (currentStatus === 'CONFIRMED') {
-        return {
-          orderGroupId: input.orderGroupId,
-          provider: input.provider,
-          eventType: input.eventType,
-          status: 'ALREADY_CONFIRMED',
-        };
-      }
-
-      const totalAmountMinor = Number(order.total_amount_minor || 0);
-      const currency = this.normalizeCurrency(order.currency, tenant.currency);
-
-      const subRes = await client.query(
-        `SELECT seller_id, subtotal_minor FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
-        [input.orderGroupId, tenant.id],
-      );
-
-      const lines: LedgerPostingLine[] = [
+      const total = Number(order.rows[0].total_amount_minor);
+      // The simulator always pays the exact order total, like a real successful payment.
+      return this.applyPaymentOutcome(
+        client,
+        tenant,
+        input.provider,
         {
-          accountCode: 'customer_funds_clearing',
-          direction: 'DEBIT',
-          amountMinor: totalAmountMinor,
+          isValid: true,
+          eventId: input.eventId || `sim_${uuidv7()}`,
+          eventType: `SIMULATED_${type || 'PAYMENT_SUCCEEDED'}`,
+          tenantId: tenant.id,
+          orderGroupId: input.orderGroupId,
+          status,
+          amountMinor: total,
+          refundedAmountMinor: total,
+          currency: this.normalizeCurrency(order.rows[0].currency, tenant.currency),
         },
-      ];
-
-      let allocatedCredits = 0;
-      for (const row of subRes.rows) {
-        const subAmt = Number(row.subtotal_minor || 0);
-        const commission = Math.floor(subAmt * 0.1);
-        const sellerShare = subAmt - commission;
-        lines.push({
-          accountCode: `seller_payable:${row.seller_id}`,
-          direction: 'CREDIT',
-          amountMinor: sellerShare,
-        });
-        lines.push({
-          accountCode: 'platform_commission_revenue',
-          direction: 'CREDIT',
-          amountMinor: commission,
-        });
-        allocatedCredits += sellerShare + commission;
-      }
-
-      if (allocatedCredits === 0 && totalAmountMinor > 0) {
-        const commission = Math.floor(totalAmountMinor * 0.1);
-        lines.push({
-          accountCode: 'platform_commission_revenue',
-          direction: 'CREDIT',
-          amountMinor: totalAmountMinor - commission,
-        });
-        lines.push({
-          accountCode: 'platform_fee_clearing',
-          direction: 'CREDIT',
-          amountMinor: commission,
-        });
-      }
-
-      const journalId = await this.ledger.postJournalEntry(client, {
-        tenantId: tenant.id,
-        referenceType: 'ORDER_CONFIRMED',
-        referenceId: input.orderGroupId,
-        description: `Webhook confirmation via ${input.provider} (${input.eventType})`,
-        currency,
-        lines,
-      });
-
-      await client.query(
-        `UPDATE order_groups SET status = 'CONFIRMED' WHERE id = $1 AND tenant_id = $2`,
-        [input.orderGroupId, tenant.id],
+        false,
       );
-
-      await client.query(
-        `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          uuidv7(),
-          tenant.id,
-          DomainEventType.ORDER_CONFIRMED,
-          input.orderGroupId,
-          JSON.stringify({
-            orderGroupId: input.orderGroupId,
-            journalId,
-            provider: input.provider,
-            eventType: input.eventType,
-          }),
-        ],
-      );
-
-      return {
-        orderGroupId: input.orderGroupId,
-        provider: input.provider,
-        eventType: input.eventType,
-        status: 'CONFIRMED',
-        journalId,
-      };
     });
+  }
+
+  private async applyPaymentOutcome(
+    client: PoolClient,
+    tenant: TenantContext,
+    provider: PaymentGatewayName,
+    event: WebhookVerificationResult,
+    enforceProvider: boolean,
+  ): Promise<WebhookResponse> {
+    const orderGroupId = event.orderGroupId!;
+    const orderRes = await client.query(
+      `SELECT id, total_amount_minor, currency, status, payment_provider
+       FROM order_groups
+       WHERE id = $1 AND tenant_id = $2
+       FOR UPDATE`,
+      [orderGroupId, tenant.id],
+    );
+    const base = { received: true as const, orderGroupId };
+
+    if (orderRes.rows.length === 0) {
+      this.logger.warn(`Webhook for unknown order ${orderGroupId} (tenant ${tenant.id})`);
+      return { ...base, status: 'IGNORED', reason: 'ORDER_NOT_FOUND' };
+    }
+
+    const order = orderRes.rows[0];
+    const currentStatus = String(order.status || 'PENDING');
+    const totalAmountMinor = Number(order.total_amount_minor || 0);
+    const currency = this.normalizeCurrency(order.currency, tenant.currency);
+
+    if (enforceProvider && order.payment_provider !== provider) {
+      return { ...base, status: 'IGNORED', reason: 'PROVIDER_MISMATCH' };
+    }
+
+    if (event.status === 'SUCCEEDED') {
+      if (currentStatus === 'CONFIRMED') return { ...base, status: 'ALREADY_CONFIRMED' };
+
+      if (currentStatus !== 'PENDING') {
+        // Money arrived for an order we already cancelled: never auto-confirm, send to finance.
+        await this.emitReview(client, tenant.id, orderGroupId, 'LATE_PAYMENT_REVIEW', {
+          provider, eventId: event.eventId, orderStatus: currentStatus, amountMinor: event.amountMinor,
+        });
+        return { ...base, status: 'LATE_PAYMENT_REVIEW' };
+      }
+
+      if (event.amountMinor !== totalAmountMinor || (event.currency && event.currency !== currency)) {
+        await this.emitReview(client, tenant.id, orderGroupId, 'PAYMENT_AMOUNT_MISMATCH', {
+          provider, eventId: event.eventId,
+          expected: { amountMinor: totalAmountMinor, currency },
+          received: { amountMinor: event.amountMinor, currency: event.currency },
+        });
+        return { ...base, status: 'AMOUNT_MISMATCH' };
+      }
+
+      const journalId = await this.confirmPendingOrder(
+        client, tenant, orderGroupId, totalAmountMinor, currency, provider, event.eventType,
+      );
+      if (event.providerIntentId) {
+        await client.query(
+          `UPDATE order_groups SET provider_intent_id = $1 WHERE id = $2 AND tenant_id = $3`,
+          [event.providerIntentId, orderGroupId, tenant.id],
+        );
+      }
+      return { ...base, status: 'CONFIRMED', journalId };
+    }
+
+    if (event.status === 'FAILED' || event.status === 'CANCELLED') {
+      // A failed retry after a successful payment must not cancel a paid order.
+      if (currentStatus !== 'PENDING') return { ...base, status: 'IGNORED', reason: `ORDER_IS_${currentStatus}` };
+
+      await client.query(
+        `UPDATE order_groups SET status = $1, updated_at = NOW(), version = version + 1
+         WHERE id = $2 AND tenant_id = $3`,
+        [event.status, orderGroupId, tenant.id],
+      );
+      await this.insertOutbox(client, tenant.id, 'ORDER_CANCELLED', orderGroupId, {
+        orderGroupId, provider, eventType: event.eventType, status: event.status,
+      });
+      return { ...base, status: event.status };
+    }
+
+    if (event.status === 'REFUNDED') {
+      if (currentStatus !== 'CONFIRMED') return { ...base, status: 'IGNORED', reason: `ORDER_IS_${currentStatus}` };
+
+      if ((event.refundedAmountMinor ?? 0) < totalAmountMinor) {
+        // Partial refunds need a per-seller split decision: a human does that, not the webhook.
+        await this.emitReview(client, tenant.id, orderGroupId, 'PARTIAL_REFUND_REVIEW', {
+          provider, eventId: event.eventId,
+          refundedAmountMinor: event.refundedAmountMinor, totalAmountMinor,
+        });
+        return { ...base, status: 'PARTIAL_REFUND_REVIEW' };
+      }
+
+      const journalId = await this.postRefundReversal(
+        client, tenant.id, orderGroupId, totalAmountMinor, currency, `PSP refund via ${provider}`,
+      );
+      await client.query(
+        `UPDATE order_groups SET status = 'CANCELLED', updated_at = NOW(), version = version + 1
+         WHERE id = $1 AND tenant_id = $2`,
+        [orderGroupId, tenant.id],
+      );
+      await this.insertOutbox(client, tenant.id, 'ORDER_REFUNDED', orderGroupId, {
+        orderGroupId, journalId, reason: 'PSP_REFUND', provider,
+      });
+      return { ...base, status: 'REFUNDED', journalId: journalId ?? undefined };
+    }
+
+    return { ...base, status: 'IGNORED', reason: 'UNHANDLED_STATUS' };
+  }
+
+  private async confirmPendingOrder(
+    client: PoolClient,
+    tenant: TenantContext,
+    orderGroupId: string,
+    totalAmountMinor: number,
+    currency: CurrencyCode,
+    provider: string,
+    eventType: string,
+  ): Promise<string> {
+    const subRes = await client.query(
+      `SELECT seller_id, subtotal_minor FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
+      [orderGroupId, tenant.id],
+    );
+
+    const lines: LedgerPostingLine[] = [
+      {
+        accountCode: 'customer_funds_clearing',
+        direction: 'DEBIT',
+        amountMinor: totalAmountMinor,
+      },
+    ];
+
+    let allocatedCredits = 0;
+    for (const row of subRes.rows) {
+      const subAmt = Number(row.subtotal_minor || 0);
+      const commission = Math.floor(subAmt * 0.1);
+      const sellerShare = subAmt - commission;
+      lines.push({
+        accountCode: `seller_payable:${row.seller_id}`,
+        direction: 'CREDIT',
+        amountMinor: sellerShare,
+      });
+      lines.push({
+        accountCode: 'platform_commission_revenue',
+        direction: 'CREDIT',
+        amountMinor: commission,
+      });
+      allocatedCredits += sellerShare + commission;
+    }
+
+    if (allocatedCredits === 0 && totalAmountMinor > 0) {
+      const commission = Math.floor(totalAmountMinor * 0.1);
+      lines.push({
+        accountCode: 'platform_commission_revenue',
+        direction: 'CREDIT',
+        amountMinor: totalAmountMinor - commission,
+      });
+      lines.push({
+        accountCode: 'platform_fee_clearing',
+        direction: 'CREDIT',
+        amountMinor: commission,
+      });
+    }
+
+    const journalId = await this.ledger.postJournalEntry(client, {
+      tenantId: tenant.id,
+      referenceType: 'ORDER_CONFIRMED',
+      referenceId: orderGroupId,
+      description: `Webhook confirmation via ${provider} (${eventType})`,
+      currency,
+      lines,
+    });
+
+    await client.query(
+      `UPDATE order_groups SET status = 'CONFIRMED', updated_at = NOW(), version = version + 1
+       WHERE id = $1 AND tenant_id = $2`,
+      [orderGroupId, tenant.id],
+    );
+
+    await this.insertOutbox(client, tenant.id, DomainEventType.ORDER_CONFIRMED, orderGroupId, {
+      orderGroupId, journalId, provider, eventType,
+    });
+
+    return journalId;
+  }
+
+  private async loadActiveTenant(client: PoolClient, tenantId: string): Promise<TenantContext | null> {
+    const { rows } = await client.query(
+      `SELECT id, slug, currency, payment_provider, max_sellers_per_cart, custom_domain
+       FROM tenants WHERE id = $1 AND status = 'ACTIVE'`,
+      [tenantId],
+    );
+    if (!rows[0]) return null;
+    return {
+      id: String(rows[0].id),
+      slug: String(rows[0].slug),
+      currency: rows[0].currency,
+      paymentProvider: rows[0].payment_provider,
+      maxSellersPerCart: Number(rows[0].max_sellers_per_cart ?? 20),
+      customDomain: rows[0].custom_domain ?? null,
+    };
+  }
+
+  private async emitReview(
+    client: PoolClient,
+    tenantId: string,
+    orderGroupId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ) {
+    this.logger.warn(`${eventType} for order ${orderGroupId}: ${JSON.stringify(payload)}`);
+    await this.insertOutbox(client, tenantId, eventType, orderGroupId, { orderGroupId, ...payload });
+  }
+
+  private async insertOutbox(
+    client: PoolClient,
+    tenantId: string,
+    eventType: string,
+    aggregateId: string,
+    payload: Record<string, unknown>,
+  ) {
+    await client.query(
+      `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [uuidv7(), tenantId, eventType, aggregateId, JSON.stringify(payload)],
+    );
   }
 
   async refundOrder(tenant: TenantContext, input: RefundOrderInput) {
@@ -229,60 +422,14 @@ export class SettlementService {
       let journalId: string | null = null;
 
       if (currentStatus === 'CONFIRMED' && totalAmountMinor > 0) {
-        const subRes = await client.query(
-          `SELECT seller_id, subtotal_minor FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
-          [input.orderGroupId, tenant.id],
-        );
-
-        const lines: LedgerPostingLine[] = [];
-        let totalDebits = 0;
-
-        for (const row of subRes.rows) {
-          const subAmt = Number(row.subtotal_minor || 0);
-          const commission = Math.floor(subAmt * 0.1);
-          const sellerShare = subAmt - commission;
-          lines.push({
-            accountCode: `seller_payable:${row.seller_id}`,
-            direction: 'DEBIT',
-            amountMinor: sellerShare,
-          });
-          lines.push({
-            accountCode: 'platform_commission_revenue',
-            direction: 'DEBIT',
-            amountMinor: commission,
-          });
-          totalDebits += sellerShare + commission;
-        }
-
-        if (totalDebits === 0) {
-          const commission = Math.floor(totalAmountMinor * 0.1);
-          lines.push({
-            accountCode: 'platform_commission_revenue',
-            direction: 'DEBIT',
-            amountMinor: totalAmountMinor - commission,
-          });
-          lines.push({
-            accountCode: 'platform_fee_clearing',
-            direction: 'DEBIT',
-            amountMinor: commission,
-          });
-          totalDebits = totalAmountMinor;
-        }
-
-        lines.push({
-          accountCode: 'customer_funds_clearing',
-          direction: 'CREDIT',
-          amountMinor: totalDebits,
-        });
-
-        journalId = await this.ledger.postJournalEntry(client, {
-          tenantId: tenant.id,
-          referenceType: 'REFUND_ISSUED',
-          referenceId: input.orderGroupId,
-          description: `Refund issued (${input.reason || 'CUSTOMER_REQUEST'})`,
+        journalId = await this.postRefundReversal(
+          client,
+          tenant.id,
+          input.orderGroupId,
+          totalAmountMinor,
           currency,
-          lines,
-        });
+          `Refund issued (${input.reason || 'CUSTOMER_REQUEST'})`,
+        );
       }
 
       await client.query(
@@ -321,6 +468,73 @@ export class SettlementService {
     }
 
     return result;
+  }
+
+  /** Reverses an ORDER_CONFIRMED journal: seller payable + commission back to clearing. */
+  private async postRefundReversal(
+    client: PoolClient,
+    tenantId: string,
+    orderGroupId: string,
+    totalAmountMinor: number,
+    currency: CurrencyCode,
+    description: string,
+  ): Promise<string | null> {
+    if (totalAmountMinor <= 0) return null;
+
+    const subRes = await client.query(
+      `SELECT seller_id, subtotal_minor FROM sub_orders WHERE order_group_id = $1 AND tenant_id = $2`,
+      [orderGroupId, tenantId],
+    );
+
+    const lines: LedgerPostingLine[] = [];
+    let totalDebits = 0;
+
+    for (const row of subRes.rows) {
+      const subAmt = Number(row.subtotal_minor || 0);
+      const commission = Math.floor(subAmt * 0.1);
+      const sellerShare = subAmt - commission;
+      lines.push({
+        accountCode: `seller_payable:${row.seller_id}`,
+        direction: 'DEBIT',
+        amountMinor: sellerShare,
+      });
+      lines.push({
+        accountCode: 'platform_commission_revenue',
+        direction: 'DEBIT',
+        amountMinor: commission,
+      });
+      totalDebits += sellerShare + commission;
+    }
+
+    if (totalDebits === 0) {
+      const commission = Math.floor(totalAmountMinor * 0.1);
+      lines.push({
+        accountCode: 'platform_commission_revenue',
+        direction: 'DEBIT',
+        amountMinor: totalAmountMinor - commission,
+      });
+      lines.push({
+        accountCode: 'platform_fee_clearing',
+        direction: 'DEBIT',
+        amountMinor: commission,
+      });
+      totalDebits = totalAmountMinor;
+    }
+
+    lines.push({
+      accountCode: 'customer_funds_clearing',
+      direction: 'CREDIT',
+      amountMinor: totalDebits,
+    });
+
+    return this.ledger.postJournalEntry(client, {
+      tenantId,
+      referenceType: 'REFUND_ISSUED',
+      referenceId: orderGroupId,
+      description,
+      currency,
+      lines,
+    });
   }
 
   async settleSellerPayout(tenant: TenantContext, input: SellerPayoutInput) {

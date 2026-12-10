@@ -117,6 +117,13 @@ export class CheckoutService {
       cancelUrl: `http://${tenant.slug}.localhost:3000/checkout/cancel`,
     });
 
+    await this.tenantDb.withTenantTransaction(tenant.id, (client) =>
+      client.query(
+        `UPDATE order_groups SET provider_intent_id = $1 WHERE id = $2 AND tenant_id = $3`,
+        [intent.providerIntentId, orderGroupId, tenant.id],
+      ),
+    );
+
     return {
       orderGroupId,
       tenant: tenant.slug,

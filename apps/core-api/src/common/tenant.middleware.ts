@@ -40,13 +40,18 @@ export class TenantResolutionMiddleware implements NestMiddleware {
   }
 
   async use(req: Request, _res: Response, next: NextFunction) {
-    const path = (req.path || req.url || '').split('?')[0];
+    // originalUrl, not req.path: Nest mounts this middleware with a wildcard, which makes
+    // req.path always "/" — that made every route look public and left req.tenant unset.
+    const path = (req.originalUrl || req.url || '').split('?')[0];
     const isPublicPath =
       path === '/' ||
       path.startsWith('/health') ||
       path.startsWith('/docs') ||
       path.startsWith('/api-json') ||
-      path.startsWith('/auth');
+      path.startsWith('/auth') ||
+      // Payment providers send no tenant header; the webhook handler reads the tenant
+      // from signature-verified metadata instead.
+      path.startsWith('/api/v1/webhooks/');
 
     // Public routes: never block on tenant/DB
     if (isPublicPath) {
