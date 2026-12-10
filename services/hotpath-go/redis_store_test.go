@@ -86,3 +86,35 @@ func TestRedisReplayAndReleaseOnce(t *testing.T) {
 		t.Fatalf("release without id must fail, got ok=%v reason=%s", ok, reason)
 	}
 }
+
+func TestRedisCommitEndsReservationWithoutReturningStock(t *testing.T) {
+	store := testRedis(t)
+	ctx := context.Background()
+	tenant, offer, res := "t-commit", fmt.Sprintf("offer-%d", os.Getpid()), fmt.Sprintf("c-%d", os.Getpid())
+	_ = store.SetStock(ctx, tenant, offer, 4)
+	store.Reserve(ctx, res, tenant, offer, 3)
+
+	if ok, left, _ := store.Commit(ctx, res, tenant, offer); !ok || left != 1 {
+		t.Fatalf("commit: ok=%v left=%d", ok, left)
+	}
+	if ok, _, _ := store.Release(ctx, res, tenant, offer, 0); ok {
+		t.Fatal("a committed (sold) reservation must not be releasable")
+	}
+	if ok, _, _ := store.Commit(ctx, res, tenant, offer); ok {
+		t.Fatal("second commit must report RESERVATION_NOT_FOUND")
+	}
+}
+
+func TestRedisRestockIsIdempotent(t *testing.T) {
+	store := testRedis(t)
+	ctx := context.Background()
+	tenant, offer, key := "t-restock", fmt.Sprintf("offer-%d", os.Getpid()), fmt.Sprintf("refund-%d", os.Getpid())
+	_ = store.SetStock(ctx, tenant, offer, 0)
+
+	if ok, left, _ := store.Restock(ctx, key, tenant, offer, 2); !ok || left != 2 {
+		t.Fatalf("restock: ok=%v left=%d", ok, left)
+	}
+	if ok, left, reason := store.Restock(ctx, key, tenant, offer, 2); !ok || left != 2 || reason != "IDEMPOTENT_REPLAY" {
+		t.Fatalf("replayed restock must not add again: ok=%v left=%d reason=%s", ok, left, reason)
+	}
+}

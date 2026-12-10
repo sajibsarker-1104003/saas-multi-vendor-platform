@@ -36,6 +36,9 @@ import { OutboxInboxService } from './modules/settlement/outbox-inbox.service';
 import { LedgerCommissionService } from './modules/settlement/ledger-commission.service';
 import { PayoutReconciliationService } from './modules/settlement/payout-reconciliation.service';
 
+import { SellerKycService } from './modules/sellers/seller-kyc.service';
+import { KycAdminController, SellerController } from './modules/sellers/seller-kyc.controller';
+
 export const PG_POOL = 'PG_POOL';
 
 @Module({
@@ -46,6 +49,8 @@ export const PG_POOL = 'PG_POOL';
     CheckoutStockController,
     LedgerReadController,
     SettlementController,
+    SellerController,
+    KycAdminController,
   ],
   providers: [
     {
@@ -76,6 +81,7 @@ export const PG_POOL = 'PG_POOL';
     TemporalClientService,
     KafkaPublisherService,
     InventoryService,
+    SellerKycService,
     StripePaymentAdapter,
     SslCommerzPaymentAdapter,
     PaymentGatewayRegistry,

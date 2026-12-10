@@ -44,17 +44,17 @@ exactly those amounts to the ledger and a refund reverses exactly those amounts,
 seller's rate later never changes what an existing order owes. Pre-004 rows were backfilled at 10%,
 the rate they were booked with.
 
-**Stock.** Checkout reserves stock in Redis and writes one `order_items` row per line
+**Stock.** Checkout reserves stock in hotpath-go (see HOTPATH_STOCK.md) and writes one `order_items` row per line
 (`stock_status = RESERVED`). Then:
 
-| What happens                          | order status | order_items  | Redis stock        |
+| What happens                          | order status | order_items  | stock (hotpath-go) |
 |---------------------------------------|--------------|--------------|--------------------|
 | verified payment succeeded            | CONFIRMED    | COMMITTED    | stays sold         |
 | payment failed / cancelled            | FAILED / CANCELLED | RELEASED | given back       |
 | gateway error while creating payment  | FAILED (API answers 502) | RELEASED | given back |
 | full refund                           | CANCELLED    | unchanged    | not restocked (goods may have shipped) |
 
-Only `RESERVED` rows change, so repeated events never release stock twice. Redis is updated after
+Only `RESERVED` rows change, so repeated events never release stock twice. hotpath-go is called after
 the DB commit: a crash in between under-counts stock (safe) instead of overselling.
 
 Not handled yet: orders abandoned in `PENDING` keep their reservation until a sweeper or the
@@ -67,7 +67,7 @@ Temporal checkout workflow (Step 4) expires them.
 `ReservationSweeperService` runs inside the API every `ORDER_EXPIRY_SWEEP_SECONDS` (default 60).
 A `PENDING` order older than `PENDING_ORDER_TTL_MINUTES` (default 30) is set to `CANCELLED`, an
 `ORDER_CANCELLED` outbox event with reason `RESERVATION_EXPIRED` is written, and its `order_items`
-are `RELEASED` (stock back in Redis). Rows are locked with `FOR UPDATE SKIP LOCKED`, so several API
+are `RELEASED` (stock back in hotpath-go). Rows are locked with `FOR UPDATE SKIP LOCKED`, so several API
 replicas, or a sweeper racing a webhook, never process the same order twice. A payment that arrives
 after expiry is not auto-confirmed: the webhook raises `LATE_PAYMENT_REVIEW` for finance.
 

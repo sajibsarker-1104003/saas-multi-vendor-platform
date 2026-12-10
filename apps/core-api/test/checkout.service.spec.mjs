@@ -9,13 +9,13 @@ const SELLER_A = "018f45a0-9c12-7000-85f2-984e1b8c9999";
 const SELLER_B = "018f45a0-9c12-7000-85f2-984e1b8c8888";
 
 /** Fake hotpath-go (same rules as the Lua scripts) and a fake DB that records rows. */
-function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, intentFails = false, hotpathDown = false } = {}) {
+function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, unverified = [], intentFails = false, hotpathDown = false } = {}) {
   const hotpath = fakeHotpath({ down: hotpathDown });
   const db = { orders: [], subOrders: [], items: [], outbox: [] };
   const client = {
     async query(sql, params = []) {
       if (sql.includes("FROM sellers")) {
-        const rows = params[1].filter((id) => id in sellers).map((id) => ({ id, commission_bps: sellers[id] }));
+        const rows = params[1].filter((id) => id in sellers).map((id) => ({ id, commission_bps: sellers[id], kyc_status: unverified.includes(id) ? "PENDING" : "VERIFIED" }));
         return { rows, rowCount: rows.length };
       }
       if (sql.includes("INSERT INTO order_groups")) { db.orders.push({ id: params[0], status: "PENDING", total: params[4] }); return { rowCount: 1 }; }
@@ -151,4 +151,14 @@ test("second line out of stock -> 409 and the first line's reservation is given 
   stock.set(key(SELLER_B, "SKU-2"), 0);
   await assert.rejects(() => service.initiateCheckout(TENANT, "idem-7", "b@x.com", items), (e) => e.getStatus?.() === 409);
   assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
+});
+
+test("a seller whose KYC is not verified cannot sell: 409, nothing saved, stock given back", async () => {
+  const { service, db, stock, key } = setup({ unverified: [SELLER_B] });
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  stock.set(key(SELLER_B, "SKU-2"), 10);
+  await assert.rejects(() => service.initiateCheckout(TENANT, "idem-8", "b@x.com", items), (e) => e.getStatus?.() === 409);
+  assert.equal(db.orders.length, 0);
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
+  assert.equal(stock.get(key(SELLER_B, "SKU-2")), 10);
 });

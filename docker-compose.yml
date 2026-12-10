@@ -117,6 +117,8 @@ services:
       # hotpath-go reads HOTPATH_PORT (PORT was ignored, so it listened on 8088 and 8080 was dead).
       HOTPATH_PORT: "8080"
       REDIS_ADDR: "redis:6379"
+      # Shared secret; core-api must send the same value. Set a real one in production.
+      HOTPATH_TOKEN: "${HOTPATH_TOKEN:-local-hotpath-token}"
       DATABASE_URL: "postgres://postgres:postgres@postgres:5432/marketplace?sslmode=disable"
     ports:
       - "8080:8080"
@@ -134,6 +136,7 @@ services:
     environment:
       PORT: "4000"
       HOTPATH_URL: "http://hotpath-go:8080"
+      HOTPATH_TOKEN: "${HOTPATH_TOKEN:-local-hotpath-token}"
       DATABASE_URL: "postgres://postgres:postgres@postgres:5432/marketplace?sslmode=disable"
       REDIS_URL: "redis://redis:6379"
       KAFKA_BROKERS: "redpanda:9092"

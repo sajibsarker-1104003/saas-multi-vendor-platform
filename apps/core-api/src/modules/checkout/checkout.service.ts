@@ -1,4 +1,4 @@
-import { BadGatewayException, BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common';
 import { v7 as uuidv7 } from 'uuid';
 import { TenantDatabase } from '@platform/database';
 import { DomainEventType, PaymentIntentResult } from '@platform/contracts';
@@ -94,7 +94,7 @@ export class CheckoutService {
         // Each seller's current rate is copied onto its sub-order: later rate changes
         // never alter what this order owes.
         const sellerRes = await client.query(
-          `SELECT id, commission_bps FROM sellers WHERE tenant_id = $1 AND id = ANY($2::uuid[])`,
+          `SELECT id, commission_bps, kyc_status FROM sellers WHERE tenant_id = $1 AND id = ANY($2::uuid[])`,
           [tenant.id, [...distinctSellers]],
         );
         const commissionBpsBySeller = new Map<string, number>(
@@ -103,6 +103,11 @@ export class CheckoutService {
         const unknown = [...distinctSellers].filter((id) => !commissionBpsBySeller.has(id));
         if (unknown.length > 0) {
           throw new BadRequestException(`Unknown seller(s) for this store: ${unknown.join(', ')}`);
+        }
+        // Only KYC-verified stores can sell. (Their reserved stock is given back by the catch below.)
+        const unverified = sellerRes.rows.filter((r) => r.kyc_status !== 'VERIFIED').map((r) => String(r.id));
+        if (unverified.length > 0) {
+          throw new ConflictException(`Seller(s) not verified yet: ${unverified.join(', ')}`);
         }
 
         await client.query(

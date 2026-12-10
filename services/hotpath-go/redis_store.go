@@ -45,6 +45,23 @@ redis.call('DEL', KEYS[2])
 return {1, redis.call('INCRBY', KEYS[1], tonumber(qty))}
 `)
 
+// commitScript ends a reservation without giving stock back: the sale is final.
+// KEYS[1]=stock key, KEYS[2]=reservation key. Returns {status, remaining}: 1 ok, 0 not found.
+var commitScript = redis.NewScript(`
+local existed = redis.call('DEL', KEYS[2])
+return {existed, tonumber(redis.call('GET', KEYS[1]) or '0')}
+`)
+
+// restockScript adds returned goods back, once per idempotency key.
+// KEYS[1]=stock key, KEYS[2]=idempotency key; ARGV[1]=qty, ARGV[2]=key TTL (seconds).
+// Returns {status, remaining}: 1 ok, 2 replay.
+var restockScript = redis.NewScript(`
+if redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', tonumber(ARGV[2])) == false then
+  return {2, tonumber(redis.call('GET', KEYS[1]) or '0')}
+end
+return {1, redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))}
+`)
+
 type RedisStore struct {
 	rdb *redis.Client
 }
@@ -119,4 +136,37 @@ func (r *RedisStore) SetStock(ctx context.Context, tenantID, offerID string, qty
 		return fmt.Errorf("negative stock")
 	}
 	return r.rdb.Set(ctx, stockKey(tenantID, offerID), qty, 0).Err()
+}
+
+func (r *RedisStore) Commit(ctx context.Context, reservationID, tenantID, offerID string) (bool, int, string) {
+	if tenantID == "" || offerID == "" || reservationID == "" {
+		return false, 0, "INVALID_COMMIT_PAYLOAD"
+	}
+	res, err := commitScript.Run(ctx, r.rdb,
+		[]string{stockKey(tenantID, offerID), reservationKey(tenantID, reservationID)},
+	).Int64Slice()
+	if err != nil || len(res) != 2 {
+		return false, 0, "REDIS_ERROR"
+	}
+	if res[0] != 1 {
+		return false, int(res[1]), "RESERVATION_NOT_FOUND"
+	}
+	return true, int(res[1]), ""
+}
+
+func (r *RedisStore) Restock(ctx context.Context, idempotencyKey, tenantID, offerID string, qty int) (bool, int, string) {
+	if tenantID == "" || offerID == "" || idempotencyKey == "" || qty <= 0 {
+		return false, 0, "INVALID_RESTOCK_PAYLOAD"
+	}
+	res, err := restockScript.Run(ctx, r.rdb,
+		[]string{stockKey(tenantID, offerID), "hotpath:restock:" + tenantID + ":" + idempotencyKey},
+		qty, 30*24*60*60,
+	).Int64Slice()
+	if err != nil || len(res) != 2 {
+		return false, 0, "REDIS_ERROR"
+	}
+	if res[0] == 2 {
+		return true, int(res[1]), "IDEMPOTENT_REPLAY"
+	}
+	return true, int(res[1]), ""
 }

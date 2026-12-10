@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -37,12 +38,17 @@ type ReleaseRequest struct {
 type StockBackend interface {
 	Reserve(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string)
 	Release(ctx context.Context, reservationID, tenantID, offerID string, qty int) (bool, int, string)
+	// Commit makes a reservation final (paid): the stock stays sold and the reservation id is forgotten.
+	Commit(ctx context.Context, reservationID, tenantID, offerID string) (bool, int, string)
+	// Restock adds returned goods back, once per idempotency key (e.g. a refund id).
+	Restock(ctx context.Context, idempotencyKey, tenantID, offerID string, qty int) (bool, int, string)
 }
 
 type MemoryStore struct {
 	mu           sync.Mutex
 	stock        map[string]int
 	reservations map[string]int
+	restocks     map[string]bool
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -105,6 +111,38 @@ func (s *MemoryStore) Release(_ context.Context, reservationID, tenantID, offerI
 	}
 	s.stock[key] = cur + releaseQty
 	return true, cur + releaseQty, ""
+}
+
+func (s *MemoryStore) Commit(_ context.Context, reservationID, tenantID, offerID string) (bool, int, string) {
+	if tenantID == "" || offerID == "" || reservationID == "" {
+		return false, 0, "INVALID_COMMIT_PAYLOAD"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.stock[tenantID+":"+offerID]
+	if _, ok := s.reservations[reservationID]; !ok {
+		return false, cur, "RESERVATION_NOT_FOUND"
+	}
+	delete(s.reservations, reservationID)
+	return true, cur, ""
+}
+
+func (s *MemoryStore) Restock(_ context.Context, idempotencyKey, tenantID, offerID string, qty int) (bool, int, string) {
+	if tenantID == "" || offerID == "" || idempotencyKey == "" || qty <= 0 {
+		return false, 0, "INVALID_RESTOCK_PAYLOAD"
+	}
+	key := tenantID + ":" + offerID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.restocks == nil {
+		s.restocks = map[string]bool{}
+	}
+	if s.restocks[tenantID+":"+idempotencyKey] {
+		return true, s.stock[key], "IDEMPOTENT_REPLAY"
+	}
+	s.restocks[tenantID+":"+idempotencyKey] = true
+	s.stock[key] += qty
+	return true, s.stock[key], ""
 }
 
 type PostgresStore struct {
@@ -251,6 +289,40 @@ func (p *PostgresStore) Release(ctx context.Context, reservationID, tenantID, of
 	return true, nextQty, ""
 }
 
+func (p *PostgresStore) Commit(ctx context.Context, reservationID, tenantID, offerID string) (bool, int, string) {
+	if tenantID == "" || offerID == "" || reservationID == "" {
+		return false, 0, "INVALID_COMMIT_PAYLOAD"
+	}
+	tag, err := p.pool.Exec(ctx, `DELETE FROM hotpath_reservations WHERE reservation_id = $1 AND tenant_id = $2`, reservationID, tenantID)
+	if err != nil {
+		return false, 0, "DB_ERROR"
+	}
+	var cur int
+	_ = p.pool.QueryRow(ctx, `SELECT available_qty FROM hotpath_stock_balances WHERE tenant_id = $1 AND offer_id = $2`, tenantID, offerID).Scan(&cur)
+	if tag.RowsAffected() == 0 {
+		return false, cur, "RESERVATION_NOT_FOUND"
+	}
+	return true, cur, ""
+}
+
+// Restock is not supported by the Postgres demo store (no idempotency table); use Redis.
+func (p *PostgresStore) Restock(_ context.Context, _, _, _ string, _ int) (bool, int, string) {
+	return false, 0, "NOT_SUPPORTED_BY_POSTGRES_BACKEND"
+}
+
+// requireToken: when HOTPATH_TOKEN is set, every stock call must carry it in x-hotpath-token.
+// This service changes real stock, so only core-api may call it.
+func requireToken(next http.HandlerFunc) http.HandlerFunc {
+	token := os.Getenv("HOTPATH_TOKEN")
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("x-hotpath-token")), []byte(token)) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func main() {
 	port := os.Getenv("HOTPATH_PORT")
 	if port == "" {
@@ -289,71 +361,60 @@ func main() {
 		})
 	})
 
-	mux.HandleFunc("/reserve", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		var req ReserveRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if req.TenantID == "" {
-			req.TenantID = r.Header.Get("x-tenant-id")
-		}
-		if req.ReservationID == "" {
-			req.ReservationID = r.Header.Get("x-idempotency-key")
-		}
-		ok, rem, reason := store.Reserve(r.Context(), req.ReservationID, req.TenantID, req.OfferID, req.Quantity)
-		status := http.StatusOK
-		if !ok {
-			status = http.StatusConflict
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(ReserveResponse{
-			ReservationID:     req.ReservationID,
-			Reserved:          ok,
-			RemainingStock:    rem,
-			Reason:            reason,
-			ProcessedAtMillis: time.Now().UnixMilli(),
+	// One handler shape for every stock operation: decode, fill tenant/id from headers, run, answer.
+	type op func(ctx context.Context, req ReserveRequest) (bool, int, string)
+	handle := func(run op) http.HandlerFunc {
+		return requireToken(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var req ReserveRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.TenantID == "" {
+				req.TenantID = r.Header.Get("x-tenant-id")
+			}
+			if req.ReservationID == "" {
+				req.ReservationID = r.Header.Get("x-idempotency-key")
+			}
+			ok, rem, reason := run(r.Context(), req)
+			status := http.StatusOK
+			if !ok {
+				status = http.StatusConflict
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(ReserveResponse{
+				ReservationID:     req.ReservationID,
+				Reserved:          ok,
+				RemainingStock:    rem,
+				Reason:            reason,
+				ProcessedAtMillis: time.Now().UnixMilli(),
+			})
 		})
-	})
+	}
 
-	mux.HandleFunc("/release", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		var req ReleaseRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if req.TenantID == "" {
-			req.TenantID = r.Header.Get("x-tenant-id")
-		}
-		if req.ReservationID == "" {
-			req.ReservationID = r.Header.Get("x-idempotency-key")
-		}
-		ok, rem, reason := store.Release(r.Context(), req.ReservationID, req.TenantID, req.OfferID, req.Quantity)
-		status := http.StatusOK
-		if !ok {
-			status = http.StatusConflict
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(ReserveResponse{
-			ReservationID:     req.ReservationID,
-			Reserved:          ok,
-			RemainingStock:    rem,
-			Reason:            reason,
-			ProcessedAtMillis: time.Now().UnixMilli(),
-		})
-	})
+	mux.HandleFunc("/reserve", handle(func(ctx context.Context, q ReserveRequest) (bool, int, string) {
+		return store.Reserve(ctx, q.ReservationID, q.TenantID, q.OfferID, q.Quantity)
+	}))
+	mux.HandleFunc("/release", handle(func(ctx context.Context, q ReserveRequest) (bool, int, string) {
+		return store.Release(ctx, q.ReservationID, q.TenantID, q.OfferID, q.Quantity)
+	}))
+	mux.HandleFunc("/commit", handle(func(ctx context.Context, q ReserveRequest) (bool, int, string) {
+		return store.Commit(ctx, q.ReservationID, q.TenantID, q.OfferID)
+	}))
+	// For /restock, reservationId carries the idempotency key (e.g. "refund:<orderId>:<line>").
+	mux.HandleFunc("/restock", handle(func(ctx context.Context, q ReserveRequest) (bool, int, string) {
+		return store.Restock(ctx, q.ReservationID, q.TenantID, q.OfferID, q.Quantity)
+	}))
 
 	addr := ":" + port
+	if os.Getenv("HOTPATH_TOKEN") == "" {
+		log.Printf("WARNING: HOTPATH_TOKEN is not set: anyone who can reach this port can change stock")
+	}
 	log.Printf("hotpath-go (%s) listening on %s", backendMode, addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatal(err)
