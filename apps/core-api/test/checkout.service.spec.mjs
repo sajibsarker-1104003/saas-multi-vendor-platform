@@ -2,23 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CheckoutService, splitCommission } from "../dist/modules/checkout/checkout.service.js";
 import { InventoryService } from "../dist/modules/inventory/inventory.service.js";
+import { fakeHotpath } from "./fake-hotpath.mjs";
 
 const TENANT = { id: "018f45a0-9c12-7000-85f2-984e1b8c01aa", slug: "dhakamart", currency: "BDT", paymentProvider: "sslcommerz", maxSellersPerCart: 20 };
 const SELLER_A = "018f45a0-9c12-7000-85f2-984e1b8c9999";
 const SELLER_B = "018f45a0-9c12-7000-85f2-984e1b8c8888";
 
-/** Fake Redis with real reserve/release semantics, and a fake DB that records rows. */
-function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, intentFails = false } = {}) {
-  const stock = new Map();
-  const redis = {
-    async eval(_lua, _n, key, qty) {
-      const cur = stock.has(key) ? stock.get(key) : -1;
-      if (cur < Number(qty)) return -1;
-      stock.set(key, cur - Number(qty));
-      return cur - Number(qty);
-    },
-    async incrby(key, qty) { stock.set(key, (stock.get(key) ?? 0) + Number(qty)); return stock.get(key); },
-  };
+/** Fake hotpath-go (same rules as the Lua scripts) and a fake DB that records rows. */
+function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, intentFails = false, hotpathDown = false } = {}) {
+  const hotpath = fakeHotpath({ down: hotpathDown });
   const db = { orders: [], subOrders: [], items: [], outbox: [] };
   const client = {
     async query(sql, params = []) {
@@ -32,7 +24,7 @@ function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, intentFails =
         return { rowCount: 1 };
       }
       if (sql.includes("INSERT INTO order_items")) {
-        db.items.push({ sub_order_id: params[3], seller_id: params[4], sku: params[5], qty: params[6], stock_status: "RESERVED" });
+        db.items.push({ id: params[0], sub_order_id: params[3], seller_id: params[4], sku: params[5], qty: params[6], stock_status: "RESERVED" });
         return { rowCount: 1 };
       }
       if (sql.includes("INSERT INTO outbox_events")) { db.outbox.push(params[2]); return { rowCount: 1 }; }
@@ -44,7 +36,7 @@ function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, intentFails =
       if (sql.includes("UPDATE order_items SET stock_status")) {
         const rows = db.items.filter((i) => i.stock_status === "RESERVED");
         for (const i of rows) i.stock_status = params[0];
-        return { rows: rows.map((i) => ({ seller_id: i.seller_id, sku: i.sku, qty: i.qty })), rowCount: rows.length };
+        return { rows: rows.map((i) => ({ id: i.id, seller_id: i.seller_id, sku: i.sku, qty: i.qty })), rowCount: rows.length };
       }
       if (sql.includes("UPDATE order_groups SET provider_intent_id")) return { rowCount: 1 };
       throw new Error(`fake db: unhandled SQL ${sql}`);
@@ -63,9 +55,11 @@ function setup({ sellers = { [SELLER_A]: 1000, [SELLER_B]: 1500 }, intentFails =
       return { provider: "sslcommerz", providerIntentId: "sess_1", status: "REQUIRES_ACTION", redirectUrl: "https://x" };
     },
   };
-  const service = new CheckoutService(tenantDb, new InventoryService(redis), { getAdapter: () => adapter });
-  const key = (seller, sku) => `stock:${TENANT.id}:${seller}:${sku}`;
-  return { service, db, stock, key };
+  const service = new CheckoutService(tenantDb, new InventoryService(hotpath), { getAdapter: () => adapter });
+  // Tiny adapter so the tests below read like before: stock.set(key(seller, sku), n) / stock.get(...)
+  const key = (seller, sku) => `${seller}:${sku}`;
+  const stock = { set: (k, n) => hotpath.set(TENANT.id, k, n), get: (k) => hotpath.get(TENANT.id, k) };
+  return { service, db, stock, key, hotpath };
 }
 
 const items = [
@@ -131,5 +125,30 @@ test("bad quantities are rejected before any stock is touched", async () => {
       (e) => e.getStatus?.() === 400,
     );
   }
+  assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
+});
+
+test("each order line's id is its hotpath reservation id", async () => {
+  const { service, db, stock, key, hotpath } = setup();
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  stock.set(key(SELLER_B, "SKU-2"), 10);
+
+  await service.initiateCheckout(TENANT, "idem-5", "b@x.com", items);
+
+  const reserved = hotpath.calls.filter(([op]) => op === "reserve").map(([, id]) => id);
+  assert.deepEqual(reserved, db.items.map((i) => i.id));
+});
+
+test("stock service down -> 503, nothing saved", async () => {
+  const { service, db } = setup({ hotpathDown: true });
+  await assert.rejects(() => service.initiateCheckout(TENANT, "idem-6", "b@x.com", items), (e) => e.getStatus?.() === 503);
+  assert.equal(db.orders.length, 0);
+});
+
+test("second line out of stock -> 409 and the first line's reservation is given back", async () => {
+  const { service, stock, key } = setup();
+  stock.set(key(SELLER_A, "SKU-1"), 10);
+  stock.set(key(SELLER_B, "SKU-2"), 0);
+  await assert.rejects(() => service.initiateCheckout(TENANT, "idem-7", "b@x.com", items), (e) => e.getStatus?.() === 409);
   assert.equal(stock.get(key(SELLER_A, "SKU-1")), 10);
 });

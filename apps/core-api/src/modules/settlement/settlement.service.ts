@@ -31,7 +31,7 @@ export interface WebhookResponse {
 }
 
 /** Internal result: lines whose stock must go back to Redis once the transaction has committed. */
-type Outcome = WebhookResponse & { restock?: StockLine[] };
+type Outcome = WebhookResponse & { restock?: StockLine[]; commit?: StockLine[] };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -119,8 +119,9 @@ export class SettlementService {
 
   /** Runs after COMMIT: gives released stock back in Redis, then strips internal fields. */
   private async finish(tenantId: string, outcome: Outcome): Promise<WebhookResponse> {
-    const { restock, ...response } = outcome;
-    if (restock?.length) await this.inventory.restock(tenantId, restock);
+    const { restock, commit, ...response } = outcome;
+    if (restock?.length) await this.inventory.releaseReservations(tenantId, restock);
+    if (commit?.length) await this.inventory.commitReservations(tenantId, commit);
     return response;
   }
 
@@ -227,7 +228,7 @@ export class SettlementService {
         return { ...base, status: 'AMOUNT_MISMATCH' };
       }
 
-      const journalId = await this.confirmPendingOrder(
+      const { journalId, committed } = await this.confirmPendingOrder(
         client, tenant, orderGroupId, totalAmountMinor, currency, provider, event.eventType,
       );
       if (event.providerIntentId) {
@@ -236,7 +237,7 @@ export class SettlementService {
           [event.providerIntentId, orderGroupId, tenant.id],
         );
       }
-      return { ...base, status: 'CONFIRMED', journalId };
+      return { ...base, status: 'CONFIRMED', journalId, commit: committed };
     }
 
     if (event.status === 'FAILED' || event.status === 'CANCELLED') {
@@ -293,7 +294,7 @@ export class SettlementService {
     currency: CurrencyCode,
     provider: string,
     eventType: string,
-  ): Promise<string> {
+  ): Promise<{ journalId: string; committed: StockLine[] }> {
     // Commission was fixed per sub-order at checkout (sub_orders.commission_bps snapshot).
     const subRes = await client.query(
       `SELECT seller_id, subtotal_minor, commission_minor, seller_net_minor
@@ -356,14 +357,15 @@ export class SettlementService {
        WHERE order_group_id = $1 AND tenant_id = $2`,
       [orderGroupId, tenant.id],
     );
-    // Paid: the reservation becomes a real sale (Redis was already decremented at checkout).
-    await this.inventory.settleReservedItems(client, tenant.id, orderGroupId, 'COMMITTED');
+    // Paid: the reservation becomes a real sale (stock was already taken at checkout);
+    // hotpath-go is told after COMMIT, via finish().
+    const committed = await this.inventory.settleReservedItems(client, tenant.id, orderGroupId, 'COMMITTED');
 
     await this.insertOutbox(client, tenant.id, DomainEventType.ORDER_CONFIRMED, orderGroupId, {
       orderGroupId, journalId, provider, eventType,
     });
 
-    return journalId;
+    return { journalId, committed };
   }
 
   private async loadActiveTenant(client: PoolClient, tenantId: string): Promise<TenantContext | null> {
@@ -483,7 +485,10 @@ export class SettlementService {
 
     if (input.restoreStock && input.sellerId && input.sku) {
       const qty = Math.max(1, Number(input.qty) || 1);
-      await this.inventory.releaseAtomic(tenant.id, input.sellerId, input.sku, qty);
+      // Idempotent per order+line: calling refund twice puts the goods back once.
+      await this.inventory.returnToStock(
+        tenant.id, `refund:${input.orderGroupId}:${input.sellerId}:${input.sku}`, input.sellerId, input.sku, qty,
+      );
     }
 
     return result;

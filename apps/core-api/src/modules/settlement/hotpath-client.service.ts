@@ -17,8 +17,9 @@ export interface HotpathReservationResult {
 @Injectable()
 export class HotpathClientService {
   private readonly logger = new Logger(HotpathClientService.name);
-  private readonly baseUrl = process.env.HOTPATH_URL ?? "http://localhost:8088";
-  private readonly timeoutMs = Number(process.env.HOTPATH_TIMEOUT_MS ?? 250);
+  private readonly baseUrl = process.env.HOTPATH_URL ?? "http://localhost:8080";
+  private readonly timeoutMs = Number(process.env.HOTPATH_TIMEOUT_MS ?? 1000);
+  private readonly token = process.env.HOTPATH_TOKEN ?? "";
 
   async reserveStock(input: HotpathReserveInput): Promise<HotpathReservationResult> {
     return this.postStock("/reserve", input);
@@ -28,8 +29,17 @@ export class HotpathClientService {
     return this.postStock("/release", input);
   }
 
+  async commitStock(input: HotpathReserveInput): Promise<HotpathReservationResult> {
+    return this.postStock("/commit", input);
+  }
+
+  /** input.reservationId is the idempotency key for the restock. */
+  async restockStock(input: HotpathReserveInput): Promise<HotpathReservationResult> {
+    return this.postStock("/restock", input);
+  }
+
   private async postStock(
-    path: "/reserve" | "/release",
+    path: "/reserve" | "/release" | "/commit" | "/restock",
     input: HotpathReserveInput,
   ): Promise<HotpathReservationResult> {
     const controller = new AbortController();
@@ -40,6 +50,7 @@ export class HotpathClientService {
         headers: {
           "Content-Type": "application/json",
           "x-tenant-id": input.tenantId,
+          ...(this.token ? { "x-hotpath-token": this.token } : {}),
           ...(input.reservationId ? { "x-idempotency-key": input.reservationId } : {}),
         },
         body: JSON.stringify(input),
@@ -54,7 +65,8 @@ export class HotpathClientService {
         reserved: Boolean(body.reserved ?? res.ok),
         fallbackUsed: false,
         remainingStock: Number(body.remainingStock ?? 0),
-        reason: body.reason,
+        // e.g. 401 (wrong HOTPATH_TOKEN) has no JSON body: keep the status visible.
+        reason: body.reason ?? (res.ok ? undefined : `HOTPATH_HTTP_${res.status}`),
       };
     } catch (err) {
       this.logger.warn(`hotpath-go ${path} failed: ${(err as Error)?.message ?? err}`);

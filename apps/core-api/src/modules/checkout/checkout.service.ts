@@ -3,7 +3,7 @@ import { v7 as uuidv7 } from 'uuid';
 import { TenantDatabase } from '@platform/database';
 import { DomainEventType, PaymentIntentResult } from '@platform/contracts';
 import { TenantContext } from '../../common/tenant.middleware';
-import { InventoryService } from '../inventory/inventory.service';
+import { InventoryService, StockLine } from '../inventory/inventory.service';
 import { PaymentGatewayRegistry } from '../payment/payment.service';
 
 export interface CheckoutItemInput {
@@ -64,17 +64,22 @@ export class CheckoutService {
       );
     }
 
-    const reservedItems: CheckoutItemInput[] = [];
-    const releaseReserved = () =>
-      this.inventory.restock(
-        tenant.id,
-        reservedItems.map((i) => ({ sellerId: i.sellerId, sku: i.sku, qty: i.qty })),
-      );
+    // Each line gets its order_items id now: it doubles as the hotpath-go reservation id.
+    const lines: StockLine[] = items.map((i) => ({
+      reservationId: uuidv7(),
+      sellerId: i.sellerId,
+      sku: i.sku,
+      qty: i.qty,
+    }));
+    const attempted: StockLine[] = [];
+    const releaseReserved = () => this.inventory.releaseReservations(tenant.id, attempted);
 
     try {
-      for (const item of items) {
-        await this.inventory.reserveAtomic(tenant.id, item.sellerId, item.sku, item.qty);
-        reservedItems.push(item);
+      for (const line of lines) {
+        // Counted before the call: a timeout may still have reserved it, and releasing an
+        // id that was never reserved is a harmless no-op.
+        attempted.push(line);
+        await this.inventory.reserve(tenant.id, line);
       }
     } catch (err) {
       await releaseReserved();
@@ -133,11 +138,11 @@ export class CheckoutService {
           );
         }
 
-        for (const item of items) {
+        for (const [idx, item] of items.entries()) {
           await client.query(
             `INSERT INTO order_items (id, tenant_id, order_group_id, sub_order_id, seller_id, sku, qty, unit_price_minor, stock_status)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'RESERVED')`,
-            [uuidv7(), tenant.id, orderGroupId, subOrderIdBySeller.get(item.sellerId), item.sellerId, item.sku, item.qty, item.unitPriceMinor],
+            [lines[idx].reservationId, tenant.id, orderGroupId, subOrderIdBySeller.get(item.sellerId), item.sellerId, item.sku, item.qty, item.unitPriceMinor],
           );
         }
 
@@ -213,6 +218,6 @@ export class CheckoutService {
       );
       return this.inventory.settleReservedItems(client, tenantId, orderGroupId, 'RELEASED');
     });
-    await this.inventory.restock(tenantId, released);
+    await this.inventory.releaseReservations(tenantId, released);
   }
 }

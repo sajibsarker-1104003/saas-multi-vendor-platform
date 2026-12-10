@@ -4,6 +4,7 @@ import Stripe from "stripe";
 import { SettlementService } from "../dist/modules/settlement/settlement.service.js";
 import { StripePaymentAdapter } from "../dist/modules/payment/adapters/stripe.adapter.js";
 import { InventoryService } from "../dist/modules/inventory/inventory.service.js";
+import { fakeHotpath } from "./fake-hotpath.mjs";
 
 const WHSEC = "whsec_unit_test_secret";
 const TENANT = "018f45a0-9c12-7000-85f2-984e1b8c02bb";
@@ -21,7 +22,7 @@ function fakeDb({ orderStatus = "PENDING", total = 2000, provider = "stripe", co
     outbox: [],
     journals: [],
     subOrders: [{ order_group_id: ORDER, seller_id: "seller-1", subtotal_minor: total, commission_minor: commission, seller_net_minor: total - commission, status: "PENDING" }],
-    items: [{ order_group_id: ORDER, seller_id: "seller-1", sku: "SKU-1", qty: 2, stock_status: "RESERVED" }],
+    items: [{ id: "item-1", order_group_id: ORDER, seller_id: "seller-1", sku: "SKU-1", qty: 2, stock_status: "RESERVED" }],
   };
   const client = {
     async query(sql, params = []) {
@@ -52,7 +53,7 @@ function fakeDb({ orderStatus = "PENDING", total = 2000, provider = "stripe", co
         // Same guard as the real SQL: only RESERVED lines move.
         const rows = state.items.filter((i) => i.order_group_id === params[2] && i.stock_status === "RESERVED");
         for (const i of rows) i.stock_status = params[0];
-        return { rows: rows.map(({ seller_id, sku, qty }) => ({ seller_id, sku, qty })), rowCount: rows.length };
+        return { rows: rows.map(({ id, seller_id, sku, qty }) => ({ id, seller_id, sku, qty })), rowCount: rows.length };
       }
       if (sql.includes("UPDATE order_groups SET provider_intent_id")) {
         state.orders.get(params[1]).provider_intent_id = params[0];
@@ -93,18 +94,18 @@ function fakeDb({ orderStatus = "PENDING", total = 2000, provider = "stripe", co
       return `jr_${state.journals.length}`;
     },
   };
-  const redis = {
-    incrbys: [],
-    async incrby(key, qty) { this.incrbys.push([key, qty]); return qty; },
-  };
-  return { state, tenantDb, ledger, redis };
+  // Checkout reserved 2 x SKU-1 under the order line's id; 8 are left on sale.
+  const hotpath = fakeHotpath();
+  hotpath.set(TENANT, "seller-1:SKU-1", 8);
+  hotpath.preReserve(TENANT, "item-1", "seller-1:SKU-1", 2);
+  return { state, tenantDb, ledger, hotpath };
 }
 
 function makeService(opts) {
   const db = fakeDb(opts);
   const stripe = new StripePaymentAdapter({ secretKey: "sk_test_x", webhookSecret: WHSEC, client: { webhooks: realStripe.webhooks } });
   const registry = { getAdapter: () => stripe };
-  const service = new SettlementService(db.tenantDb, new InventoryService(db.redis), db.ledger, registry);
+  const service = new SettlementService(db.tenantDb, new InventoryService(db.hotpath), db.ledger, registry);
   return { service, ...db };
 }
 
@@ -243,7 +244,7 @@ test("dev simulator confirms an order but is disabled in production", async () =
 });
 
 test("confirmation books the seller's snapshotted commission rate and commits the stock", async () => {
-  const { service, state, redis } = makeService({ total: 2000, commissionBps: 1500 }); // 15%
+  const { service, state, hotpath } = makeService({ total: 2000, commissionBps: 1500 }); // 15%
   const { raw, headers } = signed(succeeded());
 
   assert.equal((await service.processProviderWebhook("stripe", raw, headers)).status, "CONFIRMED");
@@ -254,7 +255,8 @@ test("confirmation books the seller's snapshotted commission rate and commits th
   assert.deepEqual(credits, { "seller_payable:seller-1": 1700, platform_commission_revenue: 300 });
   assert.equal(state.subOrders[0].status, "CONFIRMED");
   assert.equal(state.items[0].stock_status, "COMMITTED");
-  assert.equal(redis.incrbys.length, 0, "a paid order keeps its stock");
+  assert.equal(hotpath.get(TENANT, "seller-1:SKU-1"), 8, "a paid order keeps its stock");
+  assert.deepEqual(hotpath.calls, [["commit", "item-1"]], "hotpath told the sale is final");
 });
 
 test("0% commission posts no zero-amount ledger line", async () => {
@@ -267,7 +269,7 @@ test("0% commission posts no zero-amount ledger line", async () => {
 });
 
 test("payment_failed gives the reserved stock back exactly once", async () => {
-  const { service, state, redis } = makeService();
+  const { service, state, hotpath } = makeService();
   const a = signed(succeeded({ id: "evt_fail_a", type: "payment_intent.payment_failed" }));
   const b = signed(succeeded({ id: "evt_fail_b", type: "payment_intent.payment_failed" }));
 
@@ -275,7 +277,8 @@ test("payment_failed gives the reserved stock back exactly once", async () => {
   await service.processProviderWebhook("stripe", b.raw, b.headers); // a second, different failure event
 
   assert.equal(state.items[0].stock_status, "RELEASED");
-  assert.deepEqual(redis.incrbys, [[`stock:${TENANT}:seller-1:SKU-1`, 2]]);
+  assert.equal(hotpath.get(TENANT, "seller-1:SKU-1"), 10, "both units back on sale");
+  assert.deepEqual(hotpath.calls, [["release", "item-1"]], "released once");
 });
 
 test("full refund reverses the stored split, not today's rate", async () => {

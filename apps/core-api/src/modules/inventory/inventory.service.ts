@@ -1,66 +1,55 @@
-import { Injectable, ConflictException, Logger } from '@nestjs/common';
-import Redis from 'ioredis';
+import { ConflictException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { PoolClient } from 'pg';
+import { HotpathClientService } from '../settlement/hotpath-client.service';
 
-/** One order line whose Redis reservation changes state. */
+/**
+ * One order line's stock reservation. reservationId is the order_items.id: hotpath-go remembers
+ * exactly how much that id took, so release/commit never depend on a quantity sent later.
+ */
 export interface StockLine {
+  reservationId: string;
   sellerId: string;
   sku: string;
   qty: number;
 }
 
-const ATOMIC_RESERVE_LUA = `
-local current = tonumber(redis.call('GET', KEYS[1]) or '-1')
-local qty = tonumber(ARGV[1])
-if current < qty then
-  return -1
-end
-return redis.call('DECRBY', KEYS[1], qty)
-`;
+/** hotpath-go stock key for a seller's SKU: hotpath:stock:<tenant>:<sellerId>:<sku> */
+export const offerIdOf = (sellerId: string, sku: string) => `${sellerId}:${sku}`;
 
+/**
+ * Stock lives in ONE place: hotpath-go (Redis + atomic Lua). This service is core-api's only
+ * door to it; nothing in core-api touches stock keys directly.
+ */
 @Injectable()
 export class InventoryService {
   private readonly logger = new Logger(InventoryService.name);
 
-  constructor(private readonly redis: Redis) {}
+  constructor(private readonly hotpath: HotpathClientService) {}
 
-  private stockKey(tenantId: string, sellerId: string, sku: string): string {
-    return `stock:${tenantId}:${sellerId}:${sku}`;
-  }
-
-  async seedHotStock(tenantId: string, sellerId: string, sku: string, qty: number): Promise<void> {
-    await this.redis.set(this.stockKey(tenantId, sellerId, sku), qty);
-  }
-
-  async reserveAtomic(
-    tenantId: string,
-    sellerId: string,
-    sku: string,
-    qty: number,
-  ): Promise<number> {
-    const key = this.stockKey(tenantId, sellerId, sku);
-    const remaining = Number(await this.redis.eval(ATOMIC_RESERVE_LUA, 1, key, qty));
-
-    if (remaining < 0) {
-      throw new ConflictException(`Insufficient stock for SKU ${sku}`);
+  /** Takes stock for one line, or throws: 409 not enough / unknown item, 503 stock service down. */
+  async reserve(tenantId: string, line: StockLine): Promise<void> {
+    const res = await this.hotpath.reserveStock({
+      reservationId: line.reservationId,
+      tenantId,
+      offerId: offerIdOf(line.sellerId, line.sku),
+      quantity: line.qty,
+    });
+    if (res.reserved) return;
+    if (res.reason === 'INSUFFICIENT_STOCK') {
+      throw new ConflictException(`Insufficient stock for SKU ${line.sku}`);
     }
-    return remaining;
-  }
-
-  async releaseAtomic(
-    tenantId: string,
-    sellerId: string,
-    sku: string,
-    qty: number,
-  ): Promise<number> {
-    const key = this.stockKey(tenantId, sellerId, sku);
-    return this.redis.incrby(key, qty);
+    if (res.reason === 'UNKNOWN_OFFER') {
+      throw new ConflictException(`SKU ${line.sku} is not stocked`);
+    }
+    // Anything else (service down, timeout, auth, Redis error) is our problem, not the buyer's.
+    this.logger.error(`Reserve failed for ${line.reservationId}: ${res.reason}`);
+    throw new ServiceUnavailableException('Stock service unavailable, please retry');
   }
 
   /**
    * Moves an order's RESERVED lines to COMMITTED (paid) or RELEASED (given back), inside the
    * caller's DB transaction. Only lines still RESERVED change, so calling it twice is harmless.
-   * Returns the lines that changed: for RELEASED, the caller must pass them to restock()
+   * The caller passes the returned lines to commitReservations / releaseReservations
    * AFTER the transaction commits.
    */
   async settleReservedItems(
@@ -72,25 +61,64 @@ export class InventoryService {
     const { rows } = await client.query(
       `UPDATE order_items SET stock_status = $1, updated_at = NOW()
        WHERE tenant_id = $2 AND order_group_id = $3 AND stock_status = 'RESERVED'
-       RETURNING seller_id, sku, qty`,
+       RETURNING id, seller_id, sku, qty`,
       [to, tenantId, orderGroupId],
     );
-    return rows.map((r) => ({ sellerId: String(r.seller_id), sku: String(r.sku), qty: Number(r.qty) }));
+    return rows.map((r) => ({
+      reservationId: String(r.id),
+      sellerId: String(r.seller_id),
+      sku: String(r.sku),
+      qty: Number(r.qty),
+    }));
   }
 
   /**
-   * Gives released stock back in Redis. Runs after the DB commit: if the process dies in
-   * between, stock is under-counted (safe) rather than double-counted (oversell).
+   * Gives reservations back. Runs after the DB commit: if it fails, stock is under-counted
+   * (safe) rather than double-counted (oversell). Failures are logged for reconciliation.
    */
-  async restock(tenantId: string, lines: StockLine[]): Promise<void> {
+  async releaseReservations(tenantId: string, lines: StockLine[]): Promise<void> {
     for (const line of lines) {
-      try {
-        await this.releaseAtomic(tenantId, line.sellerId, line.sku, line.qty);
-      } catch (err) {
-        this.logger.error(
-          `Restock failed for ${line.sellerId}/${line.sku} x${line.qty}: ${(err as Error).message}`,
-        );
+      const res = await this.hotpath.releaseStock({
+        reservationId: line.reservationId,
+        tenantId,
+        offerId: offerIdOf(line.sellerId, line.sku),
+        quantity: line.qty,
+      });
+      // RESERVATION_NOT_FOUND is expected when the reserve itself never happened (e.g. a timeout).
+      if (!res.reserved && res.reason !== 'RESERVATION_NOT_FOUND') {
+        this.logger.error(`Release failed for ${line.reservationId} (${line.sku} x${line.qty}): ${res.reason}`);
       }
     }
+  }
+
+  /** Paid: the reservations become final sales in hotpath-go (they can no longer be released). */
+  async commitReservations(tenantId: string, lines: StockLine[]): Promise<void> {
+    for (const line of lines) {
+      const res = await this.hotpath.commitStock({
+        reservationId: line.reservationId,
+        tenantId,
+        offerId: offerIdOf(line.sellerId, line.sku),
+        quantity: line.qty,
+      });
+      if (!res.reserved) {
+        // Stock was already taken at reserve time, so the sale is safe; the reservation id
+        // just expires on its own in hotpath-go (24h).
+        this.logger.warn(`Commit not confirmed for ${line.reservationId}: ${res.reason}`);
+      }
+    }
+  }
+
+  /** Returned goods back on sale, once per idempotencyKey (a refund calling twice adds once). */
+  async returnToStock(tenantId: string, idempotencyKey: string, sellerId: string, sku: string, qty: number) {
+    const res = await this.hotpath.restockStock({
+      reservationId: idempotencyKey,
+      tenantId,
+      offerId: offerIdOf(sellerId, sku),
+      quantity: qty,
+    });
+    if (!res.reserved) {
+      this.logger.error(`Restock failed for ${sku} x${qty} (${idempotencyKey}): ${res.reason}`);
+    }
+    return res;
   }
 }

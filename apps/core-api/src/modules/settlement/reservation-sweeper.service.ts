@@ -106,7 +106,7 @@ export class ReservationSweeperService implements OnModuleInit, OnModuleDestroy 
       return ids;
     });
     // After COMMIT, like every other release path.
-    await this.inventory.restock(tenantId, restock);
+    await this.inventory.releaseReservations(tenantId, restock);
     return expired;
   }
 }
