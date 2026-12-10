@@ -61,3 +61,15 @@ Not handled yet: orders abandoned in `PENDING` keep their reservation until a sw
 Temporal checkout workflow (Step 4) expires them.
 
 `POST /api/v1/checkout/:id/confirm` was removed: it confirmed orders without any payment.
+
+## Unpaid checkouts expire
+
+`ReservationSweeperService` runs inside the API every `ORDER_EXPIRY_SWEEP_SECONDS` (default 60).
+A `PENDING` order older than `PENDING_ORDER_TTL_MINUTES` (default 30) is set to `CANCELLED`, an
+`ORDER_CANCELLED` outbox event with reason `RESERVATION_EXPIRED` is written, and its `order_items`
+are `RELEASED` (stock back in Redis). Rows are locked with `FOR UPDATE SKIP LOCKED`, so several API
+replicas, or a sweeper racing a webhook, never process the same order twice. A payment that arrives
+after expiry is not auto-confirmed: the webhook raises `LATE_PAYMENT_REVIEW` for finance.
+
+Quick local test: set `PENDING_ORDER_TTL_MINUTES=1` and `ORDER_EXPIRY_SWEEP_SECONDS=10`, restart the
+API, create a checkout and don't pay; about a minute later the order is `CANCELLED`.
