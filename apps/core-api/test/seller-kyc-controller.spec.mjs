@@ -27,3 +27,11 @@ test("own-store admin and super admin pass; the reviewer is the token's sub", ()
   admin.reject({ tenant: T, user: { sub: "root", roles: ["SUPER_ADMIN"] } }, "id-2", { reason: "blurry photo" });
   assert.deepEqual(calls.slice(-2), [["approve", T, "boss", "id-1"], ["reject", T, "root", "id-2", "blurry photo"]]);
 });
+
+test("a garbage Bearer token is a 401, not a 500", async () => {
+  const { JwtService } = await import("../dist/modules/auth/jwt.service.js");
+  const jwt = new JwtService();
+  for (const token of ["abc.def.ghi", "e30.bm90LWpzb24.x", "bnVsbA.e30.x", "e30.bnVsbA.x"]) {
+    await assert.rejects(() => jwt.verifyBearerToken(token), (e) => e.getStatus?.() === 401, token);
+  }
+});

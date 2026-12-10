@@ -24,11 +24,18 @@ export class JwtService {
     }
 
     const [headerB64, payloadB64, sigB64] = parts;
-    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
-      alg?: string;
-      kid?: string;
-    };
-    const payloadRaw = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    // Garbage in a token is the caller's mistake (401), not a server error (it used to be a 500).
+    let header: { alg?: string; kid?: string };
+    let payloadRaw: Record<string, unknown>;
+    try {
+      header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+      payloadRaw = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    } catch {
+      throw new UnauthorizedException('Malformed JWT');
+    }
+    if (!header || typeof header !== 'object' || !payloadRaw || typeof payloadRaw !== 'object') {
+      throw new UnauthorizedException('Malformed JWT');
+    }
 
     if (header.alg === 'HS256' || process.env.AUTH_MODE === 'local') {
       this.verifyHs256(`${headerB64}.${payloadB64}`, sigB64);

@@ -212,6 +212,10 @@ export class CheckoutService {
     } catch (err) {
       // Nothing was saved (the transaction rolled back), so give the Redis stock back.
       await releaseReserved();
+      // order_groups is UNIQUE (tenant_id, idempotency_key): this key already placed an order.
+      if ((err as { code?: string; constraint?: string })?.code === '23505') {
+        throw new ConflictException('This Idempotency-Key was already used for another checkout; send a new one');
+      }
       throw err;
     }
 

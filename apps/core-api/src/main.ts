@@ -21,6 +21,7 @@ async function bootstrap() {
       'x-tenant-slug',
       'Idempotency-Key',
       'idempotency-key',
+      'x-cart-token',
       'Host',
       'X-Forwarded-Host',
     ],

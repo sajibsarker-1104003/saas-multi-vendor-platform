@@ -76,7 +76,8 @@ describe("Catalog (real Postgres, rolled back)", () => {
     assert.equal((await catalog.adjustStock(A, "karim", offer.id, { delta: 5, requestId: "add-5-first" })).available, 5, "retry counts once");
     await assert.rejects(() => catalog.adjustStock(A, "karim", offer.id, { delta: -9, requestId: "remove-too-many" }), status(409));
 
-    const list = await catalog.listProducts(A, { q: "jamdani" });
+    // Filter by id: the database may already hold other products with this name (e.g. from a manual test).
+    const list = (await catalog.listProducts(A, { q: "jamdani" })).filter((x) => x.id === product.id);
     assert.equal(list.length, 1);
     assert.equal(list[0].min_price_minor, 450000);
     const detail = await catalog.getProduct(A, product.id);
@@ -113,7 +114,7 @@ describe("Catalog (real Postgres, rolled back)", () => {
     const o = await catalog.createOffer(A, "babu", { productId: p.id, sku: "TEA-500", priceMinor: 30000 });
     await catalog.adjustStock(A, "babu", o.id, { delta: 3, requestId: "first-stock" });
     await catalog.updateOffer(A, "babu", o.id, { status: "INACTIVE" });
-    assert.equal((await catalog.listProducts(A, { q: "Tea 500g" })).length, 0);
+    assert.equal((await catalog.listProducts(A, { q: "Tea 500g" })).filter((x) => x.id === p.id).length, 0);
     await assert.rejects(() => checkout.initiateCheckout(A, "idem-cat-4", "b@x.com", [{ sellerId: seller.id, sku: "TEA-500", qty: 1 }]), status(409));
   });
 
@@ -143,7 +144,7 @@ describe("Catalog (real Postgres, rolled back)", () => {
     await verifiedStore(A, "a-owner");
     await verifiedStore(B, "b-owner");
     const p = await catalog.createProduct(A, "a-owner", { title: "Only In A" });
-    assert.equal((await catalog.listProducts(B, { q: "Only In A" })).length, 0);
+    assert.equal((await catalog.listProducts(B, { q: "Only In A" })).filter((x) => x.id === p.id).length, 0);
     await assert.rejects(() => catalog.getProduct(B, p.id), status(404));
     await assert.rejects(() => catalog.createOffer(B, "b-owner", { productId: p.id, sku: "X-1", priceMinor: 100 }), status(404));
   });
@@ -170,7 +171,7 @@ describe("Catalog (real Postgres, rolled back)", () => {
     const s = await verifiedStore(A, "pct");
     const p = await catalog.createProduct(A, "pct", { title: "100% Cotton" });
     await catalog.createOffer(A, "pct", { productId: p.id, sku: "COT-1", priceMinor: 100 });
-    assert.equal((await catalog.listProducts(A, { q: "100%" })).length, 1);
+    assert.equal((await catalog.listProducts(A, { q: "100%" })).filter((x) => x.id === p.id).length, 1);
     assert.equal((await catalog.listProducts(A, { q: "%" })).filter((x) => x.id === p.id).length, 1);
     assert.equal((await catalog.listProducts(A, { q: "_00" })).filter((x) => x.id === p.id).length, 0);
   });

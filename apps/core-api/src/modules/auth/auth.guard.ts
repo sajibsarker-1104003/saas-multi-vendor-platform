@@ -16,6 +16,13 @@ export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
 export const ROLES_KEY = 'roles';
 export const Roles = (...roles: PlatformRole[]) => SetMetadata(ROLES_KEY, roles);
 
+/**
+ * Login is optional: no token -> anonymous (req.user unset); a token -> verified like anywhere else
+ * (a bad or foreign-store token is still refused). Unlike @Public(), which ignores tokens entirely.
+ */
+export const OPTIONAL_AUTH_KEY = 'optionalAuth';
+export const OptionalAuth = () => SetMetadata(OPTIONAL_AUTH_KEY, true);
+
 export const REQUIRE_TENANT_KEY = 'requireTenant';
 export const RequireTenant = () => SetMetadata(REQUIRE_TENANT_KEY, true);
 
@@ -39,7 +46,11 @@ export class AuthGuard implements CanActivate {
 
     // Allow local unauthenticated mode for smoke tests when AUTH_OPTIONAL=true
     if (!token) {
-      if (process.env.AUTH_OPTIONAL === 'true') {
+      const optional = this.reflector.getAllAndOverride<boolean>(OPTIONAL_AUTH_KEY, [
+        context.getHandler(),
+        context.getClass(),
+      ]);
+      if (optional || process.env.AUTH_OPTIONAL === 'true') {
         return true;
       }
       throw new UnauthorizedException('Missing Bearer token');
