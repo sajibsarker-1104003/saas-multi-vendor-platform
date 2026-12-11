@@ -4,12 +4,14 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { v7 as uuidv7 } from 'uuid';
 import { TenantDatabase } from '@platform/database';
 import { DomainEventType } from '@platform/contracts';
 import { TenantContext } from '../../common/tenant.middleware';
 import { InventoryService } from '../inventory/inventory.service';
+import { SearchService } from '../search/search.service';
 
 type Db = { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }> };
 
@@ -44,6 +46,7 @@ export class CatalogService {
   constructor(
     private readonly tenantDb: TenantDatabase,
     private readonly inventory: InventoryService,
+    @Optional() private readonly search?: SearchService,
   ) {}
 
   // ---------- seller side (login + own VERIFIED store) ----------
@@ -71,8 +74,9 @@ export class CatalogService {
     const sku = String(body?.sku ?? '').trim();
     if (!SKU_RE.test(sku)) throw new BadRequestException('sku must be 1-100 letters, digits, ".", "_" or "-"');
     const priceMinor = price(body?.priceMinor);
+    let created: any;
     try {
-      return await this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
+      created = await this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
         const seller = await this.verifiedSeller(client, tenant.id, ownerSub);
         const p = await client.query(`SELECT status FROM products WHERE tenant_id = $1 AND id = $2`, [tenant.id, productId]);
         if (!p.rows[0]) throw new NotFoundException('Product not found');
@@ -90,6 +94,9 @@ export class CatalogService {
       if (isUniqueViolation(err)) throw new ConflictException(`You already sell SKU ${sku}`);
       throw err;
     }
+    // After COMMIT, so the index reads the saved offer.
+    await this.search?.indexProduct(tenant.id, productId);
+    return created;
   }
 
   /** Change your offer's price and/or turn it on/off. Orders already placed keep their price. */
@@ -102,7 +109,7 @@ export class CatalogService {
       params.push(body.status); sets.push(`status = $${params.length}`);
     }
     if (sets.length === 0) throw new BadRequestException('Nothing to change: send priceMinor and/or status');
-    return this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
+    const updated = await this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
       const seller = await this.verifiedSeller(client, tenant.id, ownerSub);
       params.push(seller.id);
       const { rows } = await client.query(
@@ -117,6 +124,9 @@ export class CatalogService {
       });
       return { ...rows[0], price_minor: Number(rows[0].price_minor) };
     });
+    // After COMMIT: price or on/off changes show up in search (and disappear when the offer is off).
+    await this.search?.indexProduct(tenant.id, updated.product_id);
+    return updated;
   }
 
   /**
@@ -225,7 +235,8 @@ export class CatalogService {
         return { ...o, price_minor: Number(o.price_minor), in_stock: available === null ? null : available > 0 };
       }),
     );
-    return { ...product, offers: withStock };
+    const buyBox = withStock.find((o: any) => o.in_stock === true) ?? null;
+    return { ...product, offers: withStock, buy_box_offer_id: buyBox?.id ?? null };
   }
 
   // ---------- helpers ----------

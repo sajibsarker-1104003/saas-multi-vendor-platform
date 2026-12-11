@@ -42,7 +42,13 @@ import { KycAdminController, SellerController } from './modules/sellers/seller-k
 import { CatalogService } from './modules/catalog/catalog.service';
 import { CatalogController, SellerCatalogController } from './modules/catalog/catalog.controller';
 
+import { SearchService } from './modules/search/search.service';
+import { SearchController } from './modules/search/search.controller';
+
 import { CartService } from './modules/cart/cart.service';
+
+import { CourierService } from './modules/courier/courier.service';
+import { CourierController } from './modules/courier/courier.controller';
 import { CartController } from './modules/cart/cart.controller';
 
 export const PG_POOL = 'PG_POOL';
@@ -59,7 +65,9 @@ export const PG_POOL = 'PG_POOL';
     KycAdminController,
     SellerCatalogController,
     CatalogController,
+    SearchController,
     CartController,
+    CourierController,
   ],
   providers: [
     {
@@ -92,7 +100,9 @@ export const PG_POOL = 'PG_POOL';
     InventoryService,
     SellerKycService,
     CatalogService,
+    SearchService,
     CartService,
+    CourierService,
     StripePaymentAdapter,
     SslCommerzPaymentAdapter,
     PaymentGatewayRegistry,

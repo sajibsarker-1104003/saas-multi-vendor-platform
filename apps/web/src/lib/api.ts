@@ -94,6 +94,7 @@ export interface ProductDetail {
   description: string | null;
   category: string | null;
   offers: Offer[];
+  buy_box_offer_id: string | null;
 }
 
 export type LineProblem = "UNAVAILABLE" | "PRICE_CHANGED" | "OUT_OF_STOCK" | "NOT_ENOUGH_STOCK";

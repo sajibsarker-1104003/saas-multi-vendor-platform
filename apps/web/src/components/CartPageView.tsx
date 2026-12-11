@@ -1,26 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslations } from "next-intl";
 import StoreHeader, { cartChanged } from "@/components/StoreHeader";
 import { api, ApiError, CartLine, CartView, clearCartToken, LineProblem } from "@/lib/api";
 import { currentUser } from "@/lib/auth";
 import { formatMinorAmount } from "@/lib/tenant";
 import { useStore } from "@/lib/useStore";
 
-function problemText(line: CartLine, p: LineProblem, currency: "BDT" | "USD"): string {
-  switch (p) {
-    case "UNAVAILABLE":
-      return "No longer sold. Please remove it.";
-    case "OUT_OF_STOCK":
-      return "Out of stock. Please remove it.";
-    case "NOT_ENOUGH_STOCK":
-      return `Only ${line.maxQtyAvailable} left. Please lower the quantity.`;
-    case "PRICE_CHANGED":
-      return `Price changed from ${formatMinorAmount(line.seenPriceMinor, currency)} to ${formatMinorAmount(line.unitPriceMinor, currency)}.`;
-  }
-}
-
 export default function CartPageView() {
+  const t = useTranslations("Cart");
   const tenant = useStore();
   const [cart, setCart] = useState<CartView | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -105,23 +94,39 @@ export default function CartPageView() {
   const currency = cart?.currency || tenant.currency;
   const hasPriceChange = cart?.lines.some((l) => l.problems.includes("PRICE_CHANGED"));
 
+  const problemText = (line: CartLine, p: LineProblem): string => {
+    switch (p) {
+      case "UNAVAILABLE":
+        return t("unavailable");
+      case "OUT_OF_STOCK":
+        return t("outOfStock");
+      case "NOT_ENOUGH_STOCK":
+        return t("notEnoughStock", { left: line.maxQtyAvailable ?? 0 });
+      case "PRICE_CHANGED":
+        return t("priceChanged", {
+          from: formatMinorAmount(line.seenPriceMinor, currency),
+          to: formatMinorAmount(line.unitPriceMinor, currency),
+        });
+    }
+  };
+
   return (
     <>
       <StoreHeader tenant={tenant} />
-      <h1 style={{ fontSize: 22, marginBottom: 12 }}>Your cart</h1>
+      <h1 style={{ fontSize: 22, marginBottom: 12 }}>{t("title")}</h1>
 
       {placed && (
         <div className="card" data-testid="order-placed">
-          <h2>Order placed</h2>
-          <p>Order <code>{placed.orderGroupId}</code> · {formatMinorAmount(placed.totalAmountMinor, placed.currency)}</p>
-          <p className="muted">Card payment for this store is not in the storefront yet. The order waits for payment for 30 minutes.</p>
+          <h2>{t("orderPlaced")}</h2>
+          <p>{t("orderLabel")} <code>{placed.orderGroupId}</code> · {formatMinorAmount(placed.totalAmountMinor, placed.currency)}</p>
+          <p className="muted">{t("waitingPayment")}</p>
         </div>
       )}
 
       {error && <div className="status-box" data-testid="cart-error" style={{ marginBottom: 12 }}>{error}</div>}
 
       {cart && cart.lines.length === 0 && !placed && (
-        <p className="muted">Your cart is empty. <a href="/">Continue shopping</a></p>
+        <p className="muted">{t("empty")} <a href="/">{t("continueShopping")}</a></p>
       )}
 
       {cart && cart.lines.length > 0 && (
@@ -130,44 +135,44 @@ export default function CartPageView() {
             <div key={`${l.sellerId}:${l.sku}`} className="cart-line" data-testid="cart-line">
               <div style={{ flex: 1 }}>
                 <a href={`/products/${l.productId}`}><strong>{l.productTitle}</strong></a>
-                <div className="muted">Sold by {l.storeName} · {formatMinorAmount(l.unitPriceMinor, currency)} each</div>
+                <div className="muted">{t("soldBy", { store: l.storeName, price: formatMinorAmount(l.unitPriceMinor, currency) })}</div>
                 {l.problems.map((p) => (
-                  <div key={p} className="problem" data-testid="line-problem">{problemText(l, p, currency)}</div>
+                  <div key={p} className="problem" data-testid="line-problem">{problemText(l, p)}</div>
                 ))}
               </div>
-              <input type="number" min={0} max={99} defaultValue={l.qty} aria-label={`Quantity of ${l.productTitle}`}
+              <input type="number" min={0} max={99} defaultValue={l.qty} aria-label={t("quantityOf", { title: l.productTitle })}
                 key={`${l.sku}:${l.qty}`} disabled={busy} style={{ width: 70 }}
                 onBlur={(e) => {
                   const q = Math.max(0, Math.min(99, Math.floor(Number(e.target.value) || 0)));
                   if (q !== l.qty) setQty(l, q);
                 }} />
               <div className="price" style={{ width: 130, textAlign: "right" }}>{formatMinorAmount(l.lineTotalMinor, currency)}</div>
-              <button type="button" className="btn-secondary" disabled={busy} onClick={() => setQty(l, 0)}>Remove</button>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => setQty(l, 0)}>{t("remove")}</button>
             </div>
           ))}
 
           <div className="cart-total">
-            Subtotal ({cart.itemCount} items): <strong data-testid="subtotal">{formatMinorAmount(cart.subtotalMinor, currency)}</strong>
+            {t("subtotal", { count: cart.itemCount })} <strong data-testid="subtotal">{formatMinorAmount(cart.subtotalMinor, currency)}</strong>
           </div>
 
           {hasPriceChange && (
             <div className="status-box">
-              Some prices changed since you added them.{" "}
-              <button type="button" className="btn-primary" disabled={busy} onClick={acceptPrices}>Accept new prices</button>
+              {t("pricesChanged")}{" "}
+              <button type="button" className="btn-primary" disabled={busy} onClick={acceptPrices}>{t("acceptPrices")}</button>
             </div>
           )}
 
           <div className="field" style={{ maxWidth: 360 }}>
-            <label htmlFor="email">Email for the receipt</label>
+            <label htmlFor="email">{t("emailLabel")}</label>
             <input id="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
           </div>
           <div className="btn-row">
             <button type="button" className="btn-success" data-testid="checkout"
               disabled={busy || !cart.canCheckout || !email.trim()} onClick={checkout}>
-              {busy ? "Please wait…" : `Pay ${formatMinorAmount(cart.subtotalMinor, currency)}`}
+              {busy ? t("pleaseWait") : t("pay", { amount: formatMinorAmount(cart.subtotalMinor, currency) })}
             </button>
           </div>
-          {!cart.canCheckout && <p className="muted" style={{ marginTop: 8 }}>Fix the items marked above to continue.</p>}
+          {!cart.canCheckout && <p className="muted" style={{ marginTop: 8 }}>{t("fixItems")}</p>}
         </div>
       )}
     </>

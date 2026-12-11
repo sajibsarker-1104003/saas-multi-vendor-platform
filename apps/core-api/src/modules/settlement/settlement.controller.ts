@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Get,
   HttpCode,
   NotFoundException,
   Param,
@@ -70,5 +71,10 @@ export class SettlementController {
   @Post('payouts/seller')
   async settleSellerPayout(@Req() req: Request, @Body() body: SellerPayoutInput) {
     return this.settlementService.settleSellerPayout(req.tenant!, body);
+  }
+  @Roles('TENANT_ADMIN')
+  @Get('payouts/seller/:sellerId/balance')
+  async sellerBalance(@Req() req: Request, @Param('sellerId') sellerId: string) {
+    return this.settlementService.getPayableBalance(req.tenant!, sellerId);
   }
 }

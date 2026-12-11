@@ -43,7 +43,7 @@ export default function () {
   const res = http.post(
     `${BASE_URL}/reserve`,
     JSON.stringify({ tenantId: TENANT_ID, offerId: OFFER_ID, reservationId, quantity: 1 }),
-    { headers: { 'Content-Type': 'application/json' }, responseCallback: http.expectedStatuses(200, 409) },
+    { headers: { 'Content-Type': 'application/json', 'x-hotpath-token': __ENV.HOTPATH_TOKEN || 'local-hotpath-token' }, responseCallback: http.expectedStatuses(200, 409) },
   );
 
   let body = {};

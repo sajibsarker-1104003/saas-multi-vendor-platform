@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { PoolClient } from 'pg';
 import { v7 as uuidv7 } from 'uuid';
 import { TenantDatabase } from '@platform/database';
@@ -12,6 +12,7 @@ import { TenantContext } from '../../common/tenant.middleware';
 import { InventoryService, StockLine } from '../inventory/inventory.service';
 import { LedgerPostingLine, LedgerService } from '../ledger/ledger.service';
 import { PaymentGatewayRegistry } from '../payment/payment.service';
+import { TemporalClientService } from '../temporal/temporal.client';
 
 /** Dev-only simulator input (the old unsigned webhook body). */
 export interface SimulatePaymentInput {
@@ -59,6 +60,7 @@ export class SettlementService {
     private readonly inventory: InventoryService,
     private readonly ledger: LedgerService,
     private readonly payments: PaymentGatewayRegistry,
+    @Optional() private readonly temporal?: TemporalClientService,
   ) {}
 
   private normalizeCurrency(raw: string | null | undefined, fallback: string): CurrencyCode {
@@ -122,6 +124,14 @@ export class SettlementService {
     const { restock, commit, ...response } = outcome;
     if (restock?.length) await this.inventory.releaseReservations(tenantId, restock);
     if (commit?.length) await this.inventory.commitReservations(tenantId, commit);
+
+    // Wake up the checkout workflow waiting for this order (no-op if Temporal is off or the workflow is gone).
+    if (response.orderGroupId && ['CONFIRMED', 'FAILED', 'CANCELLED'].includes(response.status)) {
+      const signalStatus = response.status === 'CONFIRMED' ? 'SUCCEEDED' : response.status;
+      await this.temporal?.signalPaymentResult(response.orderGroupId, {
+        status: signalStatus as 'SUCCEEDED' | 'FAILED' | 'CANCELLED',
+      });
+    }
     return response;
   }
 
@@ -396,6 +406,33 @@ export class SettlementService {
     await this.insertOutbox(client, tenantId, eventType, orderGroupId, { orderGroupId, ...payload });
   }
 
+  private async payableBalance(client: PoolClient, sellerId: string) {
+    const delivered = await client.query(
+      `SELECT COALESCE(SUM(so.seller_net_minor), 0)::bigint AS total
+         FROM sub_orders so
+         JOIN order_groups og ON og.id = so.order_group_id
+        WHERE so.seller_id = $1 AND so.status = 'DELIVERED' AND og.status = 'CONFIRMED'`,
+      [sellerId],
+    );
+    const paid = await client.query(
+      `SELECT COALESCE(SUM(amount_minor), 0)::bigint AS total FROM seller_payouts WHERE seller_id = $1`,
+      [sellerId],
+    );
+    const deliveredMinor = Number(delivered.rows[0].total);
+    const paidMinor = Number(paid.rows[0].total);
+    return { deliveredMinor, paidMinor, payableMinor: deliveredMinor - paidMinor };
+  }
+
+  /** Admin view of what a seller can be paid now. A negative value means refunds still to net off. */
+  async getPayableBalance(tenant: TenantContext, sellerId: string) {
+    if (!UUID_RE.test(sellerId)) throw new BadRequestException('sellerId must be a UUID');
+    return this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
+      const seller = await client.query(`SELECT id FROM sellers WHERE id = $1`, [sellerId]);
+      if (seller.rowCount === 0) throw new NotFoundException('Seller not found in this store');
+      return { sellerId, currency: tenant.currency, ...(await this.payableBalance(client, sellerId)) };
+    });
+  }
+
   private async insertOutbox(
     client: PoolClient,
     tenantId: string,
@@ -573,6 +610,19 @@ export class SettlementService {
     const currency = this.normalizeCurrency(tenant.currency, 'USD');
 
     return this.tenantDb.withTenantTransaction(tenant.id, async (client) => {
+      // Lock the seller row so two payouts cannot both pass the balance check at the same time.
+      const seller = await client.query(`SELECT id FROM sellers WHERE id = $1 FOR UPDATE`, [input.sellerId]);
+      if (seller.rowCount === 0) throw new NotFoundException('Seller not found in this store');
+
+      // Payable = delivered sub-orders of CONFIRMED orders minus payouts already made.
+      // A refund after a payout lowers this figure, so the refunded amount is netted off future payouts.
+      const { payableMinor } = await this.payableBalance(client, input.sellerId);
+      if (amountMinor > payableMinor) {
+        throw new BadRequestException(
+          `Payout ${amountMinor} is more than the payable balance ${payableMinor} for this seller`,
+        );
+      }
+
       const journalId = await this.ledger.postJournalEntry(client, {
         tenantId: tenant.id,
         referenceType: 'PAYOUT_SETTLED',
@@ -592,6 +642,12 @@ export class SettlementService {
           },
         ],
       });
+
+      await client.query(
+        `INSERT INTO seller_payouts (id, tenant_id, seller_id, amount_minor, currency, reference, journal_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [payoutId, tenant.id, input.sellerId, amountMinor, currency, reference, journalId],
+      );
 
       await client.query(
         `INSERT INTO outbox_events (id, tenant_id, event_type, aggregate_id, payload)

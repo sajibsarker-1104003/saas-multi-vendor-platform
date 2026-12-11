@@ -7,6 +7,10 @@ SELLER_ID="${SELLER_ID:-018f45a0-9c12-7000-85f2-984e1b8c9999}"
 SKU="${SKU:-SKU-101}"
 IDEMPOTENCY_KEY="smoke-chk-$(date +%s)-$$"
 
+# Dev only: remove payout records from earlier smoke runs so each run starts from a clean payout balance.
+docker exec mv_postgres psql -U postgres -d marketplace -c "DELETE FROM seller_payouts WHERE reference LIKE 'smoke-payout-%';" > /dev/null
+echo "Cleared earlier smoke payouts"
+
 echo "=== 1. Creating Checkout Order ==="
 CHK_RES=$(curl -sS -w "\n%{http_code}" -X POST "${API_URL}/api/v1/checkout" \
   -H "Content-Type: application/json" \
@@ -34,6 +38,17 @@ WH_BODY=$(echo "$WH_RES" | sed '$d')
 echo "Webhook HTTP ${WH_CODE}: ${WH_BODY}"
 test "$WH_CODE" = "200" -o "$WH_CODE" = "201"
 
+echo "=== 2b. Shipping and delivering the seller's sub-order (payout needs a delivered order) ==="
+SUB_ID=$(docker exec mv_postgres psql -U postgres -d marketplace -tAc "SELECT id FROM sub_orders WHERE order_group_id='${ORDER_GROUP_ID}' AND seller_id='${SELLER_ID}'")
+test -n "$SUB_ID"
+NET=$(docker exec mv_postgres psql -U postgres -d marketplace -tAc "SELECT seller_net_minor FROM sub_orders WHERE id='${SUB_ID}'")
+test -n "$NET"
+curl -sS -f -X POST "${API_URL}/api/v1/sub-orders/${SUB_ID}/ship" -H "x-tenant-id: ${TENANT_ID}" > /dev/null
+curl -sS -f -X POST "${API_URL}/api/v1/dev/courier/simulate" \
+  -H "Content-Type: application/json" -H "x-tenant-id: ${TENANT_ID}" \
+  -d "{\"consignmentId\":\"MOCK-${SUB_ID}\",\"status\":\"DELIVERED\"}" > /dev/null
+echo "Sub-order ${SUB_ID} delivered"
+
 echo "=== 3. Checking Ledger Balance ==="
 LED_RES=$(curl -sS -w "\n%{http_code}" -X GET "${API_URL}/api/v1/ledger/overview?limit=5" \
   -H "x-tenant-id: ${TENANT_ID}")
@@ -47,7 +62,18 @@ IS_BALANCED=$(echo "$LED_BODY" | node -e 'const d=JSON.parse(require("fs").readF
 echo "Ledger isBalanced: ${IS_BALANCED}"
 test "$IS_BALANCED" = "true"
 
-echo "=== 4. Issuing Refund & Restoring Stock ==="
+echo "=== 4. Settling Seller Payout (before the refund) ==="
+PAY_RES=$(curl -sS -w "\n%{http_code}" -X POST "${API_URL}/api/v1/payouts/seller" \
+  -H "Content-Type: application/json" \
+  -H "x-tenant-id: ${TENANT_ID}" \
+  -d "{\"sellerId\":\"${SELLER_ID}\",\"amountMinor\":${NET},\"payoutReference\":\"smoke-payout-$(date +%s)\"}")
+
+PAY_CODE=$(echo "$PAY_RES" | tail -n1)
+PAY_BODY=$(echo "$PAY_RES" | sed '$d')
+echo "Payout HTTP ${PAY_CODE}: ${PAY_BODY}"
+test "$PAY_CODE" = "200" -o "$PAY_CODE" = "201"
+
+echo "=== 5. Issuing Refund & Restoring Stock ==="
 REF_RES=$(curl -sS -w "\n%{http_code}" -X POST "${API_URL}/api/v1/orders/${ORDER_GROUP_ID}/refund" \
   -H "Content-Type: application/json" \
   -H "x-tenant-id: ${TENANT_ID}" \
@@ -57,16 +83,5 @@ REF_CODE=$(echo "$REF_RES" | tail -n1)
 REF_BODY=$(echo "$REF_RES" | sed '$d')
 echo "Refund HTTP ${REF_CODE}: ${REF_BODY}"
 test "$REF_CODE" = "200" -o "$REF_CODE" = "201"
-
-echo "=== 5. Settling Seller Payout ==="
-PAY_RES=$(curl -sS -w "\n%{http_code}" -X POST "${API_URL}/api/v1/payouts/seller" \
-  -H "Content-Type: application/json" \
-  -H "x-tenant-id: ${TENANT_ID}" \
-  -d "{\"sellerId\":\"${SELLER_ID}\",\"amountMinor\":135000,\"payoutReference\":\"smoke-payout-$(date +%s)\"}")
-
-PAY_CODE=$(echo "$PAY_RES" | tail -n1)
-PAY_BODY=$(echo "$PAY_RES" | sed '$d')
-echo "Payout HTTP ${PAY_CODE}: ${PAY_BODY}"
-test "$PAY_CODE" = "200" -o "$PAY_CODE" = "201"
 
 echo "=== SMOKE TEST PASSED ==="

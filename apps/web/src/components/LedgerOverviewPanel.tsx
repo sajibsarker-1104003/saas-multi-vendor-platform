@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useTranslations } from "next-intl";
 import { TenantConfig, formatMinorAmount } from "@/lib/tenant";
 import { authHeaders } from "@/lib/auth";
 
@@ -48,6 +49,7 @@ interface Props {
 }
 
 export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrderId }: Props) {
+  const t = useTranslations("Console");
   const apiBaseUrl = useMemo(
     () => (process.env.NEXT_PUBLIC_CORE_API_URL || "http://localhost:4000").replace(/\/$/, ""),
     []
@@ -71,7 +73,7 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
       });
       const json = await res.json();
       if (!res.ok) {
-        setError(json?.message || `Failed to load ledger overview (${res.status})`);
+        setError(json?.message || t("failedLedger", { status: res.status }));
         return;
       }
       setData(json);
@@ -80,7 +82,7 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
     } finally {
       setLoading(false);
     }
-  }, [apiBaseUrl, tenant.tenantId]);
+  }, [apiBaseUrl, tenant.tenantId, t]);
 
   useEffect(() => {
     fetchOverview();
@@ -92,20 +94,17 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
     <section className="card" style={{ marginTop: "20px" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px" }}>
         <div>
-          <h2>3. Live Orders &amp; Double-Entry Ledger View</h2>
-          <p className="muted">
-            Tenant-isolated view from Postgres (<code>order_groups</code> &amp; <code>ledger_entries</code>) for{" "}
-            <strong>{tenant.slug}</strong>.
-          </p>
+          <h2>{t("ledgerTitle")}</h2>
+          <p className="muted">{t("ledgerDesc", { tenant: tenant.slug })}</p>
         </div>
         <button type="button" className="btn-secondary" onClick={fetchOverview} disabled={loading}>
-          {loading ? "Refreshing..." : "Refresh Ledger"}
+          {loading ? t("refreshing") : t("refreshLedger")}
         </button>
       </div>
 
       {error && (
         <div className="status-box" style={{ marginTop: "12px" }}>
-          <strong>Ledger Fetch Error:</strong> {error}
+          <strong>{t("ledgerFetchError")}</strong> {error}
         </div>
       )}
 
@@ -120,34 +119,34 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
             }}
           >
             <div className="order-item">
-              <div className="muted">Total Orders</div>
+              <div className="muted">{t("totalOrders")}</div>
               <strong style={{ fontSize: "18px" }}>{data.summary.orderCount}</strong>
             </div>
             <div className="order-item">
-              <div className="muted">Total Debits</div>
+              <div className="muted">{t("totalDebits")}</div>
               <strong style={{ fontSize: "18px" }}>
                 {formatMinorAmount(data.summary.debitTotalMinor, currency)}
               </strong>
             </div>
             <div className="order-item">
-              <div className="muted">Total Credits</div>
+              <div className="muted">{t("totalCredits")}</div>
               <strong style={{ fontSize: "18px" }}>
                 {formatMinorAmount(data.summary.creditTotalMinor, currency)}
               </strong>
             </div>
             <div className="order-item">
-              <div className="muted">Balance Status</div>
+              <div className="muted">{t("balanceStatus")}</div>
               <strong style={{ fontSize: "16px", color: data.summary.isBalanced ? "#059669" : "#dc2626" }}>
                 {data.summary.isBalanced
-                  ? "BALANCED (Δ 0)"
-                  : `UNBALANCED (Δ ${data.summary.netDeltaMinor})`}
+                  ? t("balanced")
+                  : t("unbalanced", { delta: data.summary.netDeltaMinor })}
               </strong>
             </div>
           </div>
 
-          <h3 style={{ fontSize: "15px", marginTop: "18px", marginBottom: "8px" }}>Recent Orders</h3>
+          <h3 style={{ fontSize: "15px", marginTop: "18px", marginBottom: "8px" }}>{t("recentOrders")}</h3>
           {data.orders.length === 0 ? (
-            <p className="muted">No orders found for this tenant yet.</p>
+            <p className="muted">{t("noOrders")}</p>
           ) : (
             <div className="order-list">
               {data.orders.map((ord) => (
@@ -168,7 +167,7 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
                         className="btn-secondary"
                         onClick={() => onSelectOrderId(ord.orderGroupId)}
                       >
-                        Load ID into Confirm Box
+                        {t("loadIntoConfirm")}
                       </button>
                     </div>
                   )}
@@ -177,9 +176,9 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
             </div>
           )}
 
-          <h3 style={{ fontSize: "15px", marginTop: "18px", marginBottom: "8px" }}>Recent Ledger Entries</h3>
+          <h3 style={{ fontSize: "15px", marginTop: "18px", marginBottom: "8px" }}>{t("recentEntries")}</h3>
           {data.entries.length === 0 ? (
-            <p className="muted">No ledger entries posted yet.</p>
+            <p className="muted">{t("noEntries")}</p>
           ) : (
             <div className="order-list">
               {data.entries.map((entry) => (
@@ -187,7 +186,7 @@ export default function LedgerOverviewPanel({ tenant, refreshSignal, onSelectOrd
                   <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
                     <div>
                       <strong>{entry.accountCode}</strong> · <span>{entry.direction}</span> ·{" "}
-                      <span className="muted">Journal: {entry.journalId}</span>
+                      <span className="muted">{t("journalShort", { id: entry.journalId })}</span>
                     </div>
                     <strong>{formatMinorAmount(entry.amountMinor, entry.currency || currency)}</strong>
                   </div>

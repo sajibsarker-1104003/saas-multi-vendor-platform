@@ -52,6 +52,20 @@ export class SslCommerzPaymentAdapter implements PaymentProviderAdapter {
   }
 
   async createIntent(params: CreateIntentInput): Promise<PaymentIntentResult> {
+    // DEV ONLY: skip the SSLCommerz network call so checkout works offline.
+    // Refused in production, so real payments can never be faked.
+    if (process.env.DEV_MOCK_PAYMENTS === 'true') {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('DEV_MOCK_PAYMENTS cannot be enabled in production');
+      }
+      return {
+        provider: 'sslcommerz',
+        providerIntentId: `mock_${params.orderGroupId}`,
+        status: 'REQUIRES_ACTION',
+        redirectUrl: params.successUrl,
+      };
+    }
+
     this.assertConfigured();
     const form = new URLSearchParams({
       store_id: this.storeId,

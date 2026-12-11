@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useTranslations } from "next-intl";
 import AuthBar from "@/components/AuthBar";
+import LanguageSwitcher from "@/components/LanguageSwitcher";
 import { api, mergeGuestCartIfAny, CartView } from "@/lib/api";
 import { onAuthChange } from "@/lib/auth";
 import { TenantConfig } from "@/lib/tenant";
@@ -12,6 +14,7 @@ export function cartChanged() {
 }
 
 export default function StoreHeader({ tenant, query = "" }: { tenant: TenantConfig; query?: string }) {
+  const t = useTranslations("Store");
   const [count, setCount] = useState<number | null>(null);
 
   useEffect(() => {
@@ -39,12 +42,13 @@ export default function StoreHeader({ tenant, query = "" }: { tenant: TenantConf
     <header className="topbar">
       <a href="/" className="store-name">{tenant.name}</a>
       <form action="/" method="get" className="search">
-        <input name="q" defaultValue={query} placeholder="Search products" aria-label="Search products" />
+        <input name="q" defaultValue={query} placeholder={t("searchPlaceholder")} aria-label={t("searchPlaceholder")} />
       </form>
       <div style={{ display: "flex", gap: "12px", alignItems: "center" }}>
         <a href="/cart" className="cart-link" data-testid="cart-link">
-          Cart{count ? ` (${count})` : ""}
+          {t("cart")}{count ? ` (${count})` : ""}
         </a>
+        <LanguageSwitcher />
         <AuthBar />
       </div>
     </header>

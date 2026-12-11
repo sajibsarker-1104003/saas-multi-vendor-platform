@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useTranslations } from "next-intl";
 import { TENANTS, TenantConfig, formatMinorAmount } from "@/lib/tenant";
 import { authHeaders } from "@/lib/auth";
 import LedgerOverviewPanel from "./LedgerOverviewPanel";
@@ -24,6 +25,7 @@ interface Props {
 }
 
 export default function StorefrontWorkbench({ initialTenant }: Props) {
+  const t = useTranslations("Console");
   const apiBaseUrl = useMemo(
     () => (process.env.NEXT_PUBLIC_CORE_API_URL || "http://localhost:4000").replace(/\/$/, ""),
     []
@@ -56,7 +58,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
       setSku(nextCfg.defaultSku);
       setUnitPriceMinor(nextCfg.defaultUnitPriceMinor);
       setIdempotencyKey(`ui-chk-${Date.now()}`);
-      setMessage(`Switched active preset to ${nextCfg.name} (${nextCfg.host}, ${nextCfg.currency}).`);
+      setMessage(t("switchedPreset", { name: nextCfg.name, host: nextCfg.host, currency: nextCfg.currency }));
       triggerRefresh();
     }
   };
@@ -92,7 +94,9 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
       setLastResponse({ httpStatus: res.status, data });
 
       if (!res.ok) {
-        setMessage(`Checkout failed (${res.status}): ${data?.message || "Check API logs or CORS/Host header"}`);
+        setMessage(
+          t("checkoutFailed", { status: res.status, message: data?.message || t("checkoutHint") })
+        );
         return;
       }
 
@@ -117,13 +121,14 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
       setActiveOrderId(orderGroupId);
       setOrders((prev) => [record, ...prev]);
       setIdempotencyKey(`ui-chk-${Date.now()}`);
-      setMessage(`Order created: ${orderGroupId} (${formatMinorAmount(totalAmountMinor, record.currency)})`);
+      setMessage(t("orderCreated", { id: orderGroupId, amount: formatMinorAmount(totalAmountMinor, record.currency) }));
       triggerRefresh();
     } catch (err) {
       setMessage(
-        `Network error calling ${apiBaseUrl}/api/v1/checkout: ${
-          err instanceof Error ? err.message : String(err)
-        }. Ensure Core API is running and allows CORS from :3000.`
+        t("networkCheckout", {
+          url: `${apiBaseUrl}/api/v1/checkout`,
+          error: err instanceof Error ? err.message : String(err),
+        })
       );
     } finally {
       setLoading(false);
@@ -133,7 +138,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
   const handleConfirm = async (targetOrderId?: string) => {
     const orderId = (targetOrderId || activeOrderId).trim();
     if (!orderId) {
-      setMessage("Please enter or select an Order Group ID to confirm.");
+      setMessage(t("needOrderId"));
       return;
     }
 
@@ -160,7 +165,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
       setLastResponse({ httpStatus: res.status, data });
 
       if (!res.ok) {
-        setMessage(`Confirm failed (${res.status}): ${data?.message || "Unknown error"}`);
+        setMessage(t("confirmFailed", { status: res.status, message: data?.message || t("unknownError") }));
         return;
       }
 
@@ -180,14 +185,12 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
 
       setMessage(
         data.journalId
-          ? `Order ${orderId} -> ${nextStatus} (Journal: ${data.journalId})`
-          : `Order ${orderId} -> ${nextStatus}`
+          ? t("orderConfirmedJournal", { id: orderId, status: nextStatus, journal: data.journalId })
+          : t("orderConfirmed", { id: orderId, status: nextStatus })
       );
       triggerRefresh();
     } catch (err) {
-      setMessage(
-        `Network error confirming order: ${err instanceof Error ? err.message : String(err)}`
-      );
+      setMessage(t("networkConfirm", { error: err instanceof Error ? err.message : String(err) }));
     } finally {
       setLoading(false);
     }
@@ -199,14 +202,12 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
     <>
       <div className="grid">
         <section className="card">
-          <h2>1. Multi-Tenant Storefront Checkout</h2>
-          <p className="muted">
-            Create an order group with idempotency protection and gateway routing ({tenant.gatewayHint}).
-          </p>
+          <h2>{t("checkoutTitle")}</h2>
+          <p className="muted">{t("checkoutDesc", { gateway: tenant.gatewayHint })}</p>
 
           <form onSubmit={handleCheckout}>
             <div className="field">
-              <label htmlFor="tenantSelect">Tenant Preset</label>
+              <label htmlFor="tenantSelect">{t("tenantPreset")}</label>
               <select
                 id="tenantSelect"
                 value={selectedSlug}
@@ -218,7 +219,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
             </div>
 
             <div className="field">
-              <label htmlFor="customerEmail">Customer Email</label>
+              <label htmlFor="customerEmail">{t("customerEmail")}</label>
               <input
                 id="customerEmail"
                 type="email"
@@ -229,7 +230,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
             </div>
 
             <div className="field">
-              <label htmlFor="sellerId">Seller ID (UUID)</label>
+              <label htmlFor="sellerId">{t("sellerIdLabel")}</label>
               <input
                 id="sellerId"
                 type="text"
@@ -240,7 +241,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
             </div>
 
             <div className="field">
-              <label htmlFor="sku">SKU</label>
+              <label htmlFor="sku">{t("sku")}</label>
               <input
                 id="sku"
                 type="text"
@@ -251,7 +252,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
             </div>
 
             <div className="field">
-              <label htmlFor="qty">Quantity</label>
+              <label htmlFor="qty">{t("quantity")}</label>
               <input
                 id="qty"
                 type="number"
@@ -264,7 +265,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
 
             <div className="field">
               <label htmlFor="unitPriceMinor">
-                Unit Price (Minor Units: {tenant.currency === "BDT" ? "Paisas" : "Cents"})
+                {t("unitPrice", { unit: tenant.currency === "BDT" ? t("paisa") : t("cents") })}
               </label>
               <input
                 id="unitPriceMinor"
@@ -277,7 +278,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
             </div>
 
             <div className="field">
-              <label htmlFor="idempotencyKey">Idempotency-Key</label>
+              <label htmlFor="idempotencyKey">{t("idempotencyKey")}</label>
               <input
                 id="idempotencyKey"
                 type="text"
@@ -287,32 +288,30 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
             </div>
 
             <p className="muted" style={{ marginTop: "12px" }}>
-              Estimated Total: <strong>{formatMinorAmount(estimatedTotalMinor, tenant.currency)}</strong>
+              {t("estimatedTotal")} <strong>{formatMinorAmount(estimatedTotalMinor, tenant.currency)}</strong>
             </p>
 
             <div className="btn-row">
               <button type="submit" className="btn-primary" disabled={loading}>
-                {loading ? "Processing..." : "Create Checkout Order"}
+                {loading ? t("processing") : t("createOrder")}
               </button>
               <button
                 type="button"
                 className="btn-secondary"
                 onClick={() => setIdempotencyKey(`ui-chk-${Date.now()}`)}
               >
-                New Idempotency Key
+                {t("newKey")}
               </button>
             </div>
           </form>
         </section>
 
         <section className="card">
-          <h2>2. Order Confirmation &amp; Session Activity</h2>
-          <p className="muted">
-            Confirm created orders to trigger double-entry ledger posting, outbox relay, and worker processing.
-          </p>
+          <h2>{t("confirmTitle")}</h2>
+          <p className="muted">{t("confirmDesc")}</p>
 
           <div className="field">
-            <label htmlFor="confirmOrderId">Order Group ID</label>
+            <label htmlFor="confirmOrderId">{t("orderGroupId")}</label>
             <input
               id="confirmOrderId"
               type="text"
@@ -329,13 +328,13 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
               disabled={loading}
               onClick={() => handleConfirm()}
             >
-              {loading ? "Confirming..." : "Confirm Order"}
+              {loading ? t("confirming") : t("confirmOrder")}
             </button>
           </div>
 
           {message && (
             <div className="status-box">
-              <strong>Status:</strong> {message}
+              <strong>{t("statusLabel")}</strong> {message}
             </div>
           )}
 
@@ -348,12 +347,12 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
                     <span className="muted">{ord.status}</span>
                   </div>
                   <div className="muted" style={{ marginTop: "4px" }}>
-                    Tenant: <code>{ord.tenant}</code> · Amount:{" "}
+                    {t("tenantLabel")} <code>{ord.tenant}</code> · {t("amountLabel")}{" "}
                     <strong>{formatMinorAmount(ord.totalAmountMinor, ord.currency)}</strong>
                     {ord.journalId ? (
                       <>
                         {" "}
-                        · Journal: <code>{ord.journalId}</code>
+                        · {t("journalLabel")} <code>{ord.journalId}</code>
                       </>
                     ) : null}
                   </div>
@@ -366,7 +365,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
                         handleConfirm(ord.orderGroupId);
                       }}
                     >
-                      Confirm / Check Idempotency
+                      {t("checkIdem")}
                     </button>
                     {ord.redirectUrl && (
                       <a
@@ -376,7 +375,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
                         className="muted"
                         style={{ alignSelf: "center" }}
                       >
-                        Gateway Checkout URL ↗
+                        {t("gatewayUrl")}
                       </a>
                     )}
                   </div>
@@ -387,7 +386,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
 
           {lastResponse !== null && (
             <div style={{ marginTop: "16px" }}>
-              <div className="muted">Latest API Response:</div>
+              <div className="muted">{t("latestResponse")}</div>
               <pre>{JSON.stringify(lastResponse, null, 2)}</pre>
             </div>
           )}
@@ -399,7 +398,7 @@ export default function StorefrontWorkbench({ initialTenant }: Props) {
         refreshSignal={refreshSignal}
         onSelectOrderId={(orderId) => {
           setActiveOrderId(orderId);
-          setMessage(`Selected order ${orderId} for confirmation.`);
+          setMessage(t("selectedOrder", { id: orderId }));
         }}
       />
 

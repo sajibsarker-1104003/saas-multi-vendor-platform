@@ -33,18 +33,13 @@ export class TemporalClientService implements OnModuleInit {
     return this.client !== null;
   }
 
-  async startCheckoutWorkflow(input: {
-    workflowId: string;
-    tenantId: string;
-    idempotencyKey: string;
-    payload: Record<string, unknown>;
-  }): Promise<WorkflowHandle | null> {
+  async startCheckoutWorkflow(input: { orderGroupId: string }): Promise<WorkflowHandle | null> {
     if (!this.client) return null;
     try {
       const handle = await this.client.workflow.start('checkoutSagaWorkflow', {
         taskQueue: process.env.TEMPORAL_TASK_QUEUE || 'checkout',
-        workflowId: input.workflowId,
-        args: [input],
+        workflowId: input.orderGroupId,
+        args: [{ orderGroupId: input.orderGroupId }],
       });
       return handle;
     } catch (err) {
@@ -55,7 +50,7 @@ export class TemporalClientService implements OnModuleInit {
 
   async signalPaymentResult(
     workflowId: string,
-    result: { status: 'SUCCEEDED' | 'FAILED'; providerIntentId?: string },
+    result: { status: 'SUCCEEDED' | 'FAILED' | 'CANCELLED' },
   ): Promise<boolean> {
     if (!this.client) return false;
     try {

@@ -1,5 +1,6 @@
 services:
   postgres:
+    restart: unless-stopped
     image: postgres:16-alpine
     container_name: mv_postgres
     environment:
@@ -19,6 +20,7 @@ services:
       retries: 5
 
   redis:
+    restart: unless-stopped
     image: redis:7-alpine
     container_name: mv_redis
     command: redis-server --appendonly yes
@@ -33,6 +35,7 @@ services:
       retries: 5
 
   redpanda:
+    restart: unless-stopped
     image: docker.redpanda.com/redpandadata/redpanda:v24.2.4
     container_name: mv_redpanda
     command:
@@ -50,6 +53,7 @@ services:
       - "9644:9644"
 
   meilisearch:
+    restart: unless-stopped
     image: getmeili/meilisearch:v1.10
     container_name: mv_meilisearch
     environment:
@@ -62,6 +66,7 @@ services:
 
   # Phase 0: Keycloak OIDC (realm import optional; local JWT works without it)
   keycloak:
+    restart: unless-stopped
     image: quay.io/keycloak/keycloak:26.0
     container_name: mv_keycloak
     # Imports infra/keycloak/import/platform-realm.json on first start (skipped if the realm exists).
@@ -87,6 +92,7 @@ services:
 
   # Phase 0: Temporal (dev server — single binary image)
   temporal:
+    restart: unless-stopped
     image: temporalio/auto-setup:1.25.2
     container_name: mv_temporal
     depends_on:
@@ -98,13 +104,25 @@ services:
       - POSTGRES_USER=postgres
       - POSTGRES_PWD=postgres
       - POSTGRES_SEEDS=postgres
-      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development-sql.yaml
     ports:
       - "7233:7233"
-    volumes:
-      - temporal_data:/etc/temporal
+
+  temporal-worker:
+    build:
+      context: .
+      dockerfile: apps/core-api/Dockerfile.worker
+    container_name: mv_temporal_worker
+    command: ["node", "dist/temporal/worker.js"]
+    environment:
+      TEMPORAL_ADDRESS: "temporal:7233"
+      TEMPORAL_NAMESPACE: "default"
+      TEMPORAL_TASK_QUEUE: "checkout"
+    depends_on:
+      - temporal
+    restart: unless-stopped
 
   temporal-ui:
+    restart: unless-stopped
     image: temporalio/ui:2.31.2
     container_name: mv_temporal_ui
     depends_on:
@@ -116,6 +134,7 @@ services:
       - "8088:8080"
 
   hotpath-go:
+    restart: unless-stopped
     build:
       context: ./services/hotpath-go
     container_name: mv_hotpath_go
@@ -135,6 +154,7 @@ services:
         condition: service_healthy
 
   core-api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: apps/core-api/Dockerfile
@@ -169,6 +189,7 @@ services:
         condition: service_started
 
   web:
+    restart: unless-stopped
     build:
       context: ./apps/web
     container_name: mv_web

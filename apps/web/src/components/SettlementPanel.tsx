@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useTranslations } from "next-intl";
 import { TenantConfig, formatMinorAmount } from "@/lib/tenant";
 import { authHeaders } from "@/lib/auth";
 
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export default function SettlementPanel({ tenant, activeOrderId, onActionComplete }: Props) {
+  const t = useTranslations("Console");
   const apiBaseUrl = useMemo(
     () => (process.env.NEXT_PUBLIC_CORE_API_URL || "http://localhost:4000").replace(/\/$/, ""),
     []
@@ -43,19 +45,19 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
       });
       const data = await res.json();
       if (!res.ok) {
-        onActionComplete(`Settlement request failed (${res.status}): ${data?.message || "Error"}`, {
-          httpStatus: res.status,
-          data,
-        });
+        onActionComplete(
+          t("settlementFailed", { status: res.status, message: data?.message || t("errorWord") }),
+          { httpStatus: res.status, data }
+        );
         return;
       }
-      onActionComplete(`Completed ${path} -> status: ${data.status || "OK"}`, {
+      onActionComplete(t("completed", { path, status: data.status || t("okWord") }), {
         httpStatus: res.status,
         data,
       });
     } catch (err) {
       onActionComplete(
-        `Settlement network error: ${err instanceof Error ? err.message : String(err)}`
+        t("settlementNetwork", { error: err instanceof Error ? err.message : String(err) })
       );
     } finally {
       setLoading(false);
@@ -64,7 +66,7 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
 
   const handleSimulateWebhook = async () => {
     if (!orderIdToUse) {
-      onActionComplete("Enter or select an Order Group ID before simulating webhook.");
+      onActionComplete(t("enterOrderWebhook"));
       return;
     }
     // Real gateways call /api/v1/webhooks/:provider with a signature; this console uses the
@@ -79,7 +81,7 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
 
   const handleRefund = async () => {
     if (!orderIdToUse) {
-      onActionComplete("Enter or select an Order Group ID to refund.");
+      onActionComplete(t("enterOrderRefund"));
       return;
     }
     await callEndpoint(`/api/v1/orders/${encodeURIComponent(orderIdToUse)}/refund`, {
@@ -101,18 +103,15 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
 
   return (
     <section className="card" style={{ marginTop: "20px" }}>
-      <h2>4. Payment Webhooks, Refunds &amp; Seller Payouts</h2>
-      <p className="muted">
-        Simulate gateway webhooks (Stripe / SSLCommerz IPN), post refund reversals, and settle seller payouts
-        with double-entry ledger entries.
-      </p>
+      <h2>{t("settleTitle")}</h2>
+      <p className="muted">{t("settleDesc")}</p>
 
       <div className="field">
-        <label htmlFor="settlementOrderId">Order Group ID (for Webhook / Refund)</label>
+        <label htmlFor="settlementOrderId">{t("settleOrderId")}</label>
         <input
           id="settlementOrderId"
           type="text"
-          placeholder={activeOrderId || "Select an order ID above or paste UUID"}
+          placeholder={activeOrderId || t("settlePlaceholder")}
           value={targetOrderId || activeOrderId}
           onChange={(e) => setTargetOrderId(e.target.value)}
         />
@@ -120,29 +119,29 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
 
       <div className="grid" style={{ marginTop: "12px" }}>
         <div className="order-item">
-          <h3 style={{ fontSize: "15px", marginTop: 0 }}>Gateway Webhook Simulator</h3>
+          <h3 style={{ fontSize: "15px", marginTop: 0 }}>{t("webhookSim")}</h3>
           <div className="field">
-            <label htmlFor="webhookProvider">Provider</label>
+            <label htmlFor="webhookProvider">{t("provider")}</label>
             <select
               id="webhookProvider"
               value={provider}
               onChange={(e) => setProvider(e.target.value === "sslcommerz" ? "sslcommerz" : "stripe")}
             >
-              <option value="sslcommerz">sslcommerz (BDT IPN)</option>
-              <option value="stripe">stripe (USD Webhook)</option>
+              <option value="sslcommerz">{t("sslOpt")}</option>
+              <option value="stripe">{t("stripeOpt")}</option>
             </select>
           </div>
           <div className="field">
-            <label htmlFor="webhookEvent">Event Type</label>
+            <label htmlFor="webhookEvent">{t("eventType")}</label>
             <select
               id="webhookEvent"
               value={webhookEvent}
               onChange={(e) => setWebhookEvent(e.target.value)}
             >
-              <option value="payment_intent.succeeded">payment_intent.succeeded (Confirm)</option>
-              <option value="IPN_VALID">IPN_VALID (Confirm)</option>
-              <option value="payment_intent.payment_failed">payment_intent.payment_failed (Cancel)</option>
-              <option value="charge.refunded">charge.refunded (Refund)</option>
+              <option value="payment_intent.succeeded">payment_intent.succeeded ({t("tagConfirm")})</option>
+              <option value="IPN_VALID">IPN_VALID ({t("tagConfirm")})</option>
+              <option value="payment_intent.payment_failed">payment_intent.payment_failed ({t("tagCancel")})</option>
+              <option value="charge.refunded">charge.refunded ({t("tagRefund")})</option>
             </select>
           </div>
           <div className="btn-row">
@@ -152,15 +151,15 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
               disabled={loading}
               onClick={handleSimulateWebhook}
             >
-              {loading ? "Sending..." : "Simulate Webhook"}
+              {loading ? t("sending") : t("simulateWebhook")}
             </button>
           </div>
         </div>
 
         <div className="order-item">
-          <h3 style={{ fontSize: "15px", marginTop: 0 }}>Order Refund &amp; Reversal</h3>
+          <h3 style={{ fontSize: "15px", marginTop: 0 }}>{t("refundTitle")}</h3>
           <div className="field">
-            <label htmlFor="refundReason">Refund Reason</label>
+            <label htmlFor="refundReason">{t("refundReason")}</label>
             <input
               id="refundReason"
               type="text"
@@ -175,7 +174,7 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
                 checked={restoreStock}
                 onChange={(e) => setRestoreStock(e.target.checked)}
               />
-              Restore Redis hot stock ({tenant.defaultSku})
+              {t("restoreStock", { sku: tenant.defaultSku })}
             </label>
           </div>
           <div className="btn-row">
@@ -185,17 +184,17 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
               disabled={loading}
               onClick={handleRefund}
             >
-              {loading ? "Refunding..." : "Issue Refund"}
+              {loading ? t("refunding") : t("issueRefund")}
             </button>
           </div>
         </div>
       </div>
 
       <form onSubmit={handlePayout} className="order-item" style={{ marginTop: "14px" }}>
-        <h3 style={{ fontSize: "15px", marginTop: 0 }}>Seller Payout Settlement</h3>
+        <h3 style={{ fontSize: "15px", marginTop: 0 }}>{t("payoutTitle")}</h3>
         <div className="grid">
           <div className="field">
-            <label htmlFor="payoutSellerId">Seller ID (UUID)</label>
+            <label htmlFor="payoutSellerId">{t("payoutSellerId")}</label>
             <input
               id="payoutSellerId"
               type="text"
@@ -206,7 +205,9 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
           </div>
           <div className="field">
             <label htmlFor="payoutAmountMinor">
-              Payout Amount (Minor Units: {formatMinorAmount(Math.max(0, Number(payoutAmountMinor) || 0), tenant.currency)})
+              {t("payoutAmount", {
+                amount: formatMinorAmount(Math.max(0, Number(payoutAmountMinor) || 0), tenant.currency),
+              })}
             </label>
             <input
               id="payoutAmountMinor"
@@ -220,7 +221,7 @@ export default function SettlementPanel({ tenant, activeOrderId, onActionComplet
         </div>
         <div className="btn-row">
           <button type="submit" className="btn-success" disabled={loading}>
-            {loading ? "Settling..." : "Settle Seller Payout"}
+            {loading ? t("settling") : t("settlePayout")}
           </button>
         </div>
       </form>

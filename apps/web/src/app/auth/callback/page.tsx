@@ -1,10 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useTranslations } from "next-intl";
 import { completeLogin } from "@/lib/auth";
 
 // Keycloak sends the browser here after login (?code=...&state=...).
 export default function AuthCallbackPage() {
+  const t = useTranslations("Auth");
   const [error, setError] = useState<string | null>(null);
   const started = useRef(false);
 
@@ -20,12 +22,12 @@ export default function AuthCallbackPage() {
     <main className="container">
       {error ? (
         <div className="card">
-          <h2>Login failed</h2>
+          <h2>{t("loginFailed")}</h2>
           <p className="muted">{error}</p>
-          <a href="/">Back to the store</a>
+          <a href="/">{t("backToStore")}</a>
         </div>
       ) : (
-        <p className="muted">Signing you in…</p>
+        <p className="muted">{t("signingIn")}</p>
       )}
     </main>
   );

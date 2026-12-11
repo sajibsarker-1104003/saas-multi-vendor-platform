@@ -1,10 +1,11 @@
-import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, Optional } from '@nestjs/common';
 import { v7 as uuidv7 } from 'uuid';
 import { TenantDatabase } from '@platform/database';
 import { DomainEventType, PaymentIntentResult } from '@platform/contracts';
 import { TenantContext } from '../../common/tenant.middleware';
 import { InventoryService, StockLine } from '../inventory/inventory.service';
 import { PaymentGatewayRegistry } from '../payment/payment.service';
+import { TemporalClientService } from '../temporal/temporal.client';
 
 
 /** Where the payment page sends the buyer back. STOREFRONT_URL may contain {slug}, e.g. https://{slug}.example.com */
@@ -46,6 +47,7 @@ export class CheckoutService {
     private readonly tenantDb: TenantDatabase,
     private readonly inventory: InventoryService,
     private readonly paymentRegistry: PaymentGatewayRegistry,
+    @Optional() private readonly temporal?: TemporalClientService,
   ) {}
 
   private validateItems(items: CheckoutItemInput[]) {
@@ -253,6 +255,10 @@ export class CheckoutService {
         [intent.providerIntentId, orderGroupId, tenant.id],
       ),
     );
+
+    // Payment session is ready: the workflow now waits for the payment result signal.
+    // If Temporal is down this returns null and the reservation sweeper still expires the order.
+    await this.temporal?.startCheckoutWorkflow({ orderGroupId });
 
     return {
       orderGroupId,
